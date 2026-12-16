@@ -1395,10 +1395,24 @@ namespace cryptonote
       const tx_pool_options *local_opts = &opts;
       if (flash_rollback_height && info.approved_flash)
       {
-        // If this is an approved flash then pass a copy of the options with the flag added
-        tx_opts = opts;
-        tx_opts.approved_flash = true;
-        local_opts = &tx_opts;
+        if (is_token_operation_tx(info.tx.type))
+        {
+          // Token operations are never flash-eligible (see handle_flash in
+          // quorumnet.cpp). Even when a quorum signature set claims approval
+          // (an old-version or misbehaving quorum), do not grant the flash
+          // privileges -- mempool conflict eviction and blockchain rollback --
+          // to a tx whose validity the rollback machinery cannot preserve.
+          // It is still added below as an ordinary transaction.
+          MWARNING("Ignoring flash approval for token operation tx " << info.tx_hash
+                   << " (tx type " << info.tx.type << "): token operations cannot be flash transactions");
+        }
+        else
+        {
+          // If this is an approved flash then pass a copy of the options with the flag added
+          tx_opts = opts;
+          tx_opts.approved_flash = true;
+          local_opts = &tx_opts;
+        }
       }
       if (m_mempool.add_tx(info.tx, info.tx_hash, *info.blob, weight, info.tvc, *local_opts, version, flash_rollback_height))
       {
@@ -1585,9 +1599,37 @@ namespace cryptonote
     if (flashes.empty())
       return added;
 
+    // Token operations are never flash-eligible (see handle_flash in
+    // quorumnet.cpp). Drop any claimed approval for one before recording it,
+    // so a signature set produced by an old-version or misbehaving quorum
+    // cannot give a token operation flash status (reported to peers and
+    // defended against conflicting txs) on this node. The pool is consulted
+    // before taking the flash lock: add_flashes runs after the txs
+    // themselves were handled, so a known tx is in the pool by now; an
+    // unknown one keeps its signature data harmlessly and is caught by
+    // handle_parsed_txs when its body arrives.
+    std::vector<std::shared_ptr<flash_tx>> eligible;
+    eligible.reserve(flashes.size());
+    for (auto &b : flashes)
+    {
+      cryptonote::blobdata blob;
+      if (m_mempool.get_transaction(b->get_txhash(), blob))
+      {
+        cryptonote::transaction tx;
+        crypto::hash hash;
+        if (parse_and_validate_tx_from_blob(blob, tx, hash) && is_token_operation_tx(tx.type))
+        {
+          MWARNING("Ignoring flash signatures for token operation tx " << b->get_txhash()
+                   << " (tx type " << tx.type << "): token operations cannot be flash transactions");
+          continue;
+        }
+      }
+      eligible.push_back(b);
+    }
+
     auto lock = m_mempool.flash_unique_lock();
 
-    for (auto &b : flashes)
+    for (auto &b : eligible)
       if (b->approved())
         if (m_mempool.add_existing_flash(b))
           added++;
@@ -1603,6 +1645,22 @@ namespace cryptonote
   //-----------------------------------------------------------------------------------------------
   std::future<std::pair<flash_result, std::string>> core::handle_flash_tx(const std::string &tx_blob)
   {
+    // Token operations are never flash-eligible; the flash quorum enforces
+    // this too (see handle_flash in quorumnet.cpp). Rejecting here as well
+    // gives the submitter an immediate, specific error instead of waiting
+    // out the flash quorum round-trip. An unparseable blob is left for the
+    // quorumnet path, which already reports it.
+    {
+      cryptonote::transaction tx;
+      crypto::hash tx_hash;
+      if (parse_and_validate_tx_from_blob(tx_blob, tx, tx_hash) && is_token_operation_tx(tx.type))
+      {
+        std::promise<std::pair<flash_result, std::string>> promise;
+        promise.set_value({flash_result::rejected,
+            "Token operations (register/mint/update/burn) cannot be flash transactions"});
+        return promise.get_future();
+      }
+    }
     return quorumnet_send_flash(*this, tx_blob);
   }
   //-----------------------------------------------------------------------------------------------

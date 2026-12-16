@@ -748,14 +748,24 @@ void process_flash_signatures(QnetState &qnet, const std::shared_ptr<flash_tx> &
     }
 
     if (became_approved) {
-        MINFO("Accumulated enough signatures for flash tx: enabling tx relay");
-        auto &pool = qnet.core.get_pool();
-        {
-            auto lock = pool.flash_unique_lock();
-            pool.add_existing_flash(btxptr);
+        // Token operations are never flash-eligible (see handle_flash): this
+        // node signed a rejection for one, but a majority of old-version or
+        // misbehaving validators may still have approved it. Do not record
+        // such an approval as a flash here either.
+        const auto* flash_tx_body = std::get_if<cryptonote::transaction>(&btx.tx);
+        if (flash_tx_body && cryptonote::is_token_operation_tx(flash_tx_body->type)) {
+            MWARNING("Not recording quorum approval for token operation tx " << btx.get_txhash()
+                     << " (tx type " << flash_tx_body->type << "): token operations cannot be flash transactions");
+        } else {
+            MINFO("Accumulated enough signatures for flash tx: enabling tx relay");
+            auto &pool = qnet.core.get_pool();
+            {
+                auto lock = pool.flash_unique_lock();
+                pool.add_existing_flash(btxptr);
+            }
+            pool.set_relayable({{btx.get_txhash()}});
+            qnet.core.relay_txpool_transactions();
         }
-        pool.set_relayable({{btx.get_txhash()}});
-        qnet.core.relay_txpool_transactions();
     }
 
     if (signatures.empty())
@@ -1067,6 +1077,20 @@ void handle_flash(Message& m, QnetState& qnet) {
     if (tx.version < min || tx.version > max) {
         approved = false;
         MINFO("Flash TX " << tx_hash << " rejected because TX version " << tx.version << " invalid: TX version not between " << min << " and " << max);
+    } else if (cryptonote::is_token_operation_tx(tx.type)) {
+        // Token operations (register/mint/update/burn) are never
+        // flash-eligible. Their validity depends on token registry state --
+        // supply caps, the current owner key, the one-pending-operation-per-
+        // token rule -- which another operation mined meanwhile can
+        // invalidate. Flash can only repair key-image conflicts by rolling
+        // back recent blocks; it cannot roll back for registry staleness, so
+        // an approved token-op flash could become permanently unminable while
+        // holding a finality promise this quorum must never break. Honest
+        // wallets never request this (flash priority is refused for
+        // non-standard tx types); this refuses it from modified clients and
+        // direct RPC submissions too.
+        approved = false;
+        MINFO("Flash TX " << tx_hash << " rejected: token operations (tx type " << tx.type << ") cannot be flash transactions");
     } else {
         bool already_in_mempool;
         cryptonote::tx_verification_context tvc = {};

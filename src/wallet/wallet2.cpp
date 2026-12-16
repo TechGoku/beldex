@@ -9315,9 +9315,22 @@ uint64_t wallet2::get_fee_percent(uint32_t priority, txtype type) const
 
   if (priority == 0) // 0 means no explicit priority was given, so use the wallet default
   {
-    priority = m_default_priority > 0 ? m_default_priority : (uint32_t) tx_priority_flash;
-    if (priority == tx_priority_flash && !flashable)
-      priority = tx_priority_unimportant; // The flash default is unusable for this tx, so fall back to unimportant
+    if (cryptonote::is_token_operation_tx(type))
+    {
+      // Token operations default to unimportant, regardless of the wallet's
+      // default priority: their cost is dominated by the consensus-fixed
+      // burn/governance amounts, and the one-pending-operation-per-token and
+      // one-operation-per-token-per-block rules leave no fee race for a
+      // higher multiplier to win. An explicit priority argument on the
+      // command still overrides this (flash stays refused below).
+      priority = tx_priority_unimportant;
+    }
+    else
+    {
+      priority = m_default_priority > 0 ? m_default_priority : (uint32_t) tx_priority_flash;
+      if (priority == tx_priority_flash && !flashable)
+        priority = tx_priority_unimportant; // The flash default is unusable for this tx, so fall back to unimportant
+    }
   }
 
   // If it's a flashable tx then we flash it for everything priority other than unimportant.

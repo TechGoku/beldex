@@ -635,6 +635,21 @@ namespace cryptonote
     auto &tx = var::get<transaction>(flash.tx); // will throw if just a hash w/o a transaction
     auto txhash = get_transaction_hash(tx);
 
+    // Token operations are never flash-eligible (see handle_flash in
+    // quorumnet.cpp): their validity depends on token registry state that the
+    // flash rollback machinery cannot restore, so this node must neither sign
+    // off on nor record a flash for one. The tx itself may still enter the
+    // pool through ordinary relay as a normal transaction.
+    if (is_token_operation_tx(tx.type))
+    {
+      MWARNING("Refusing flash for token operation tx " << txhash << " (tx type " << tx.type
+               << "): token operations cannot be flash transactions");
+      tvc.m_verbose_error = "token operations cannot be flash transactions";
+      tvc.m_verifivation_failed = true;
+      flash_exists = false;
+      return false;
+    }
+
     {
       auto lock = flash_shared_lock();
       flash_exists = m_flashes.count(txhash);
@@ -1702,7 +1717,36 @@ namespace cryptonote
           continue;
 
         std::string reason;
-        if (validate_tx_token_operations_against_db(m_blockchain.get_db(), pool_tx, reason, blk.major_version))
+        bool evict = !validate_tx_token_operations_against_db(m_blockchain.get_db(), pool_tx, reason, blk.major_version);
+
+        // The registry re-validation above cannot catch a registration whose
+        // collateral window has lapsed: that window is a chain-height rule,
+        // not a registry rule. It slides up one block per block
+        // (beldex_economy.h), so once its minimum passes the declared unlock
+        // height the registration can never be mined again -- no template
+        // selects it and any block carrying it is rejected -- yet without
+        // this check it would keep holding its token's pending slot and its
+        // key images until pool expiry.
+        if (!evict && pool_tx.type == txtype::register_privacy_token)
+        {
+          tx_extra_collateral_lock coll_lock;
+          if (get_collateral_lock_from_tx_extra(pool_tx.extra, coll_lock) &&
+              coll_lock.output_index < pool_tx.vout.size())
+          {
+            const uint64_t unlock_height = pool_tx.get_unlock_time(coll_lock.output_index);
+            // The block after `blk` is validated with chain height block_height + 1.
+            const uint64_t min_unlock = tokens::registration_collateral_min_unlock_height(block_height + 1);
+            if (unlock_height < min_unlock)
+            {
+              evict = true;
+              reason = "collateral unlock height " + std::to_string(unlock_height) +
+                       " is below the minimum " + std::to_string(min_unlock) +
+                       " required for the next block; the registration can never be mined";
+            }
+          }
+        }
+
+        if (!evict)
           continue;
 
         LOG_PRINT_L1("Evicting token operation tx " << tx_hash

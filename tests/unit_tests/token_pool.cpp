@@ -5,7 +5,11 @@
 #include "cryptonote_core/uptime_proof.h"
 #include "blockchain_db/lmdb/db_lmdb.h"
 #include "cryptonote_basic/token_descriptor_operation_utils.h"
+#include "cryptonote_core/token_history_utils.h"
+#include "crypto/token_proofs.h"
 #include "ringct/rctOps.h"
+#include "ringct/rctSigs.h"
+#include "beldex_economy.h"
 #include "random_path.h"
 
 namespace cryptonote {
@@ -24,7 +28,9 @@ struct tx_pool_test_access
   static void flash_approved(tx_memory_pool& pool, const crypto::hash& id)
   {
     auto lock = pool.flash_unique_lock();
-    pool.m_flashes[id] = std::make_shared<flash_tx>(1, id);
+    // Height must be large enough for a valid base flash quorum height
+    // (> FLASH_QUORUM_LAG), or flash_tx's constructor asserts in debug builds.
+    pool.m_flashes[id] = std::make_shared<flash_tx>(100, id);
   }
   static bool in_flash_list(const tx_memory_pool& pool, const crypto::hash& id)
   {
@@ -109,6 +115,64 @@ protected:
     result.vin.emplace_back(input);
     if (!add_token_descriptor_operation_to_tx_extra(result.extra, op))
       throw std::runtime_error("Cannot encode pool fixture");
+    return result;
+  }
+  // A registration that genuinely passes validate_tx_token_operations_against_db,
+  // so an eviction of it is attributable to nothing but the collateral window:
+  // zero initial supply (the declared amount commits to 0 and no mint fan-out
+  // is required), a real composition proof, a real ownership signature by the
+  // declared owner (secret scalar 7), and a collateral lock pointing at a
+  // native output locked until `collateral_unlock`.
+  transaction registration_with_collateral(unsigned token, uint64_t collateral_unlock, uint64_t nonce)
+  {
+    tx_extra_token_descriptor_operation op{};
+    op.operation_type = token_descriptor_operation_type::register_token;
+    op.fields = token_field_descriptor | token_field_amount_commitment;
+    op.descriptor.ticker = "TOKEN" + std::to_string(token);
+    op.descriptor.full_name = "Template test";
+    op.descriptor.owner = rct::rct2pk(rct::scalarmultBase(rct::d2h(7)));
+    op.descriptor.total_max_supply = 100;
+    const rct::key commitment_mask = rct::d2h(11);
+    const rct::key C = rct::scalarmultBase(commitment_mask); // C = 0*token_id + mask*G + 0*X
+    op.amount_commitment = rct::rct2pk(C);
+
+    transaction result{};
+    result.version = txversion::v4_tx_types;
+    result.type = txtype::register_privacy_token;
+    txin_to_key input{};
+    input.k_image = rct::rct2ki(rct::scalarmultBase(rct::d2h(nonce)));
+    result.vin.emplace_back(input);
+    tx_out zy_out{};
+    zy_out.target = tx_out_zyphora{}; // backs the declared amount
+    result.vout.push_back(zy_out);
+    tx_out collateral_out{};
+    collateral_out.target = txout_to_key{};
+    result.vout.push_back(collateral_out);
+    result.output_unlock_times = {0, collateral_unlock};
+
+    tx_extra_collateral_lock lock{};
+    lock.output_index = 1;
+    if (!add_token_descriptor_operation_to_tx_extra(result.extra, op) ||
+        !add_collateral_lock_to_tx_extra(result.extra, lock))
+      throw std::runtime_error("Cannot encode pool fixture");
+
+    // Both proofs sign the finished prefix (extra, outputs, unlock heights).
+    crypto::hash prefix_hash;
+    get_transaction_prefix_hash(result, prefix_hash);
+
+    rct::token_operation_proof aop{};
+    aop.flags = 1;
+    if (!crypto::generate_linear_composition_proof(rct::hash2rct(prefix_hash), C,
+            commitment_mask, rct::zero(), aop.composition_proof))
+      throw std::runtime_error("Cannot prove pool fixture commitment");
+    result.token_proofs.emplace_back(aop);
+
+    rct::token_operation_ownership_proof own{};
+    const rct::key own_msg =
+        rct::get_hf22_token_ownership_message(rct::hash2rct(prefix_hash), result.token_proofs);
+    if (!crypto::generate_schnorr_sig(own_msg, rct::pk2rct(op.descriptor.owner), rct::d2h(7), own.sig))
+      throw std::runtime_error("Cannot sign pool fixture registration");
+    result.token_proofs.emplace_back(own);
     return result;
   }
   // `verified` models whether the tx passed its input check when it entered
@@ -207,6 +271,81 @@ TEST_F(TokenPool, EvictedStaleTokenOpLeavesTheFlashList)
   EXPECT_FALSE(tx_pool_test_access::in_flash_list(pool, stale));
   tx_pool_test_access::prune_flash_list(pool);
   EXPECT_FALSE(tx_pool_test_access::in_flash_list(pool, stale));
+}
+
+// Token operations must never become flashes: their validity depends on
+// token registry state (supply caps, the owner key, the per-token pending
+// and per-block slots) that the flash rollback machinery cannot restore, so
+// a flash finality promise for one cannot be kept. add_new_flash is the pool
+// half of that rule (the quorum half lives in quorumnet's handle_flash); it
+// must refuse the tx up front, before any validation, and record nothing in
+// the flash list or the pool.
+TEST_F(TokenPool, TokenOpsAreRefusedAsFlashes)
+{
+  for (size_t kind = 0; kind < 4; ++kind)
+  {
+    auto op_tx = tx(kind, 1, kind + 1);
+    const auto id = get_transaction_hash(op_tx);
+    auto flash_ptr = std::make_shared<flash_tx>(100);
+    flash_ptr->tx = op_tx;
+
+    tx_verification_context tvc{};
+    bool flash_exists = true;
+    EXPECT_FALSE(pool.add_new_flash(flash_ptr, tvc, flash_exists)) << "tx type index " << kind;
+    EXPECT_FALSE(flash_exists) << "tx type index " << kind;
+    EXPECT_TRUE(tvc.m_verifivation_failed) << "tx type index " << kind;
+    EXPECT_EQ(tvc.m_verbose_error, "token operations cannot be flash transactions");
+    EXPECT_FALSE(tx_pool_test_access::in_flash_list(pool, id)) << "tx type index " << kind;
+    EXPECT_EQ(pool.get_transactions_count(), 0u) << "tx type index " << kind;
+  }
+}
+
+// The collateral unlock window slides up one block
+// per block, so a pooled registration whose unlock height falls below the
+// next block's minimum can never be mined again -- yet it still passes the
+// registry re-validation, which knows nothing of chain height. It must be
+// evicted at the block that lapses it, releasing its token's pending slot
+// and key images, instead of squatting them for MEMPOOL_TX_LIVETIME.
+// kept_by_block registrations stay exempt: on an alt chain the height, and
+// with it the window, may differ.
+TEST_F(TokenPool, LapsedCollateralWindowEvictsPooledRegistration)
+{
+  // on_blockchain_inc below delivers the block of height 101, so the next
+  // block is validated at chain height 102.
+  const uint64_t min_unlock = tokens::registration_collateral_min_unlock_height(102);
+  const auto lapsed = registration_with_collateral(1, min_unlock - 1, 1);
+  const auto fresh  = registration_with_collateral(2, min_unlock, 2);
+  const auto alt    = registration_with_collateral(3, min_unlock - 1, 3);
+
+  // All three pass the registry re-validation, so any eviction below is
+  // attributable to the collateral window alone.
+  for (const transaction* t : {&lapsed, &fresh, &alt})
+  {
+    std::string why;
+    ASSERT_TRUE(validate_tx_token_operations_against_db(*db, *t, why, feature::PRIVACY_TOKENS)) << why;
+  }
+
+  const auto lapsed_id = insert(lapsed, 1, /*verified=*/true, /*kept_by_block=*/false);
+  const auto fresh_id  = insert(fresh, 2, /*verified=*/true, /*kept_by_block=*/false);
+  const auto alt_id    = insert(alt, 3, /*verified=*/true, /*kept_by_block=*/true);
+  ASSERT_EQ(pool.get_transactions_count(), 3);
+
+  block blk{};
+  blk.major_version = feature::PRIVACY_TOKENS;
+  blk.miner_tx.vin.emplace_back(txin_gen{101});
+  ASSERT_TRUE(pool.on_blockchain_inc(blk));
+
+  std::vector<crypto::hash> ids;
+  pool.get_transaction_hashes(ids);
+  // The lapsed registration is gone and its token's pending slot is free...
+  EXPECT_EQ(std::count(ids.begin(), ids.end(), lapsed_id), 0);
+  EXPECT_FALSE(tx_pool_test_access::duplicate(pool, tx(1, 1, 9)));
+  // ...the one still minable in the next block survives, slot held...
+  EXPECT_EQ(std::count(ids.begin(), ids.end(), fresh_id), 1);
+  EXPECT_TRUE(tx_pool_test_access::duplicate(pool, tx(1, 2, 9)));
+  // ...and the kept_by_block one is exempt despite its lapsed window.
+  EXPECT_EQ(std::count(ids.begin(), ids.end(), alt_id), 1);
+  EXPECT_EQ(ids.size(), 2u);
 }
 
 TEST_F(TokenPool, SameTokenPairsConflictExceptBurnsIncludingReorgRestores)
