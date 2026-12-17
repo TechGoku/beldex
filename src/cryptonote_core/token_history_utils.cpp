@@ -449,7 +449,7 @@ bool load_token_state(BlockchainDB& db, const crypto::token_id& token_id, token_
   return true;
 }
 
-bool apply_tokens_from_block(BlockchainDB& db, uint64_t height, const std::vector<transaction>& txs, std::string* reason)
+bool apply_tokens_from_block(BlockchainDB& db, uint64_t height, const std::vector<transaction>& txs, hf hf_version, std::string* reason)
 {
   std::vector<token_undo_entry> undo;
   // In-memory working set of the states we mutate this block. Keeping it here (as
@@ -462,7 +462,7 @@ bool apply_tokens_from_block(BlockchainDB& db, uint64_t height, const std::vecto
   {
     size_t skip = 0;
     tx_extra_token_descriptor_operation tdo{};
-    while (get_token_descriptor_operation_from_tx_extra(tx.extra, tdo, skip++))
+    while (get_token_descriptor_operation_from_tx_extra(tx.extra, tdo, hf_version, skip++))
     {
       const crypto::token_id token_id = get_or_calculate_token_id(tdo);
       if (token_id == crypto::null_tid)
@@ -557,7 +557,7 @@ bool pop_block_and_rewind_tokens(BlockchainDB& db, block& blk, std::vector<trans
   return rewind_tokens_for_height(db, height, reason);
 }
 
-bool check_block_token_op_exclusivity(const transaction& tx, std::unordered_set<crypto::token_id>& seen, std::string& reason)
+bool check_block_token_op_exclusivity(const transaction& tx, std::unordered_set<crypto::token_id>& seen, std::string& reason, hf hf_version)
 {
   if (tx.type != txtype::register_privacy_token && tx.type != txtype::mint_token &&
       tx.type != txtype::update_token)
@@ -565,7 +565,7 @@ bool check_block_token_op_exclusivity(const transaction& tx, std::unordered_set<
 
   size_t op_index = 0;
   tx_extra_token_descriptor_operation op{};
-  while (get_token_descriptor_operation_from_tx_extra(tx.extra, op, op_index++))
+  while (get_token_descriptor_operation_from_tx_extra(tx.extra, op, hf_version, op_index++))
   {
     const crypto::token_id token_id = get_or_calculate_token_id(op);
     if (!seen.insert(token_id).second)
@@ -593,8 +593,8 @@ bool validate_token_transaction_fees(const transaction& tx, hf hf_version, netwo
   }
 
   tx_extra_token_descriptor_operation op{}, extra_op{};
-  if (!get_token_descriptor_operation_from_tx_extra(tx.extra, op, 0) ||
-      get_token_descriptor_operation_from_tx_extra(tx.extra, extra_op, 1) ||
+  if (!get_token_descriptor_operation_from_tx_extra(tx.extra, op, hf_version, 0) ||
+      get_token_descriptor_operation_from_tx_extra(tx.extra, extra_op, hf_version, 1) ||
       op.operation_type != expected)
   {
     reason = "Token fees require exactly one operation matching the transaction type";
@@ -607,7 +607,7 @@ bool validate_token_transaction_fees(const transaction& tx, hf hf_version, netwo
     reason = "Token operation is not enabled at this hardfork";
     return false;
   }
-  const uint64_t burned = get_burned_amount_from_tx_extra(tx.extra);
+  const uint64_t burned = get_burned_amount_from_tx_extra(tx.extra, hf_version);
   const uint64_t fee = tx.rct_signatures.txnFee;
   if (!policy.paid(burned, fee))
   {
@@ -645,7 +645,7 @@ bool validate_tx_token_operations_against_db(
                               ? count_zyphora_outputs(tx)
                               : 0;
 
-  while (get_token_descriptor_operation_from_tx_extra(tx.extra, op, op_index++))
+  while (get_token_descriptor_operation_from_tx_extra(tx.extra, op, hf_version, op_index++))
   {
     saw_token_op = true;
 

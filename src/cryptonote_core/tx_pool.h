@@ -653,6 +653,20 @@ namespace cryptonote
     void unindex_token_ops(const transaction_prefix &tx, const crypto::hash &txid);
 
     /**
+     * @brief re-derive the cached miner fee of every pooled tx under a new version
+     *
+     * A tx's fee is cached in its metadata when it arrives, under the rules of the block it is
+     * then expected in, and part of it (the burn amount) is read from tx_extra, which another
+     * version may read differently. Consensus never uses the cached value: block validation and
+     * the block template compute the fee from the tx. This keeps the pool's fee order, relaying
+     * and statistics in line with what a block would pay. Callers must hold m_transactions_lock
+     * and the blockchain lock.
+     *
+     * @param version the version of the next block
+     */
+    void recompute_fees(hf version);
+
+    /**
      * @brief is some OTHER pooled tx already carrying an operation on this token?
      *
      * @param token_id the token to look for
@@ -740,6 +754,9 @@ namespace cryptonote
     //! container for spent key images from the transactions in the pool
     key_images_container m_spent_key_images;
     mutable std::unordered_map<crypto::token_id, crypto::hash> m_pending_token_ops;
+
+    //! the version the cached fees were last computed under (see recompute_fees)
+    hf m_fee_version = hf::none;
 
     //TODO: this time should be a named constant somewhere, not hard-coded
     //! interval on which to check for stale/"stuck" transactions

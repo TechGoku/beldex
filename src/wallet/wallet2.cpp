@@ -17215,7 +17215,10 @@ uint64_t wallet2::import_key_images(const std::vector<std::pair<crypto::key_imag
       pd.m_amount_in = pd.m_amount_out = td.amount();       // fee is unknown
       pd.m_block_height                = 0;                 // spent block height is unknown
       const crypto::hash &spent_txid   = crypto::null_hash; // spent txid is unknown
-      bool stake                       = master_nodes::tx_get_staking_components(td.m_tx, nullptr /*stake*/, td.m_txid);
+      // Read the tx as the network read it: under the version of its block (newest rules while
+      // its height is not known yet, e.g. an unmined flash).
+      const cryptonote::hf tx_hf       = td.m_block_height ? cryptonote::get_network_version(nettype(), td.m_block_height) : cryptonote::hf_max;
+      bool stake                       = master_nodes::tx_get_staking_components(td.m_tx, nullptr /*stake*/, td.m_txid, tx_hf);
       pd.m_pay_type = stake ? wallet::pay_type::stake : wallet::pay_type::out;
       m_confirmed_txs.insert(std::make_pair(spent_txid, pd));
     }

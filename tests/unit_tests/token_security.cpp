@@ -319,7 +319,7 @@ protected:
   static std::string proof_reason(const emission& e)
   {
     std::string reason;
-    EXPECT_FALSE(rct::verTokenProofs(e.tx, e.rings, e.token_id_rings, reason));
+    EXPECT_FALSE(rct::verTokenProofs(e.tx, e.rings, e.token_id_rings, reason, feature::PRIVACY_TOKENS));
     return reason;
   }
   // make_emission leaves out the token range proof, which is checked right
@@ -355,7 +355,7 @@ TEST_F(TokenSecurity, MatchingOperationsPassAndEveryCrossTypedPairFails)
       // Isolate proof-set prevalidation from unrelated signature requirements.
       crossed.token_proofs.clear();
       crossed.vin.clear();
-      EXPECT_FALSE(rct::verTokenProofs(crossed, {}, {}, reason));
+      EXPECT_FALSE(rct::verTokenProofs(crossed, {}, {}, reason, feature::PRIVACY_TOKENS));
       EXPECT_NE(reason.find("cross-typed"), std::string::npos) << reason;
     }
   }
@@ -716,7 +716,7 @@ TEST_F(TokenSecurity, DuplicateOperationsRejectedAtBothValidationLayers)
     EXPECT_NE(reason.find("exactly one"), std::string::npos) << reason;
     tx.token_proofs.clear();
     tx.vin.clear();
-    EXPECT_FALSE(rct::verTokenProofs(tx, {}, {}, reason));
+    EXPECT_FALSE(rct::verTokenProofs(tx, {}, {}, reason, feature::PRIVACY_TOKENS));
     EXPECT_NE(reason.find("exactly one"), std::string::npos) << reason;
   }
 }
@@ -793,7 +793,7 @@ TEST_F(TokenSecurity, TokenProofSetHasOneCanonicalEncoding)
   // surjection/range proofs), which is why only the reason is inspected.
   auto prevalidation_reason = [](const transaction& tx) {
     std::string reason;
-    rct::verTokenProofs(tx, {}, {}, reason);
+    rct::verTokenProofs(tx, {}, {}, reason, feature::PRIVACY_TOKENS);
     return reason;
   };
   auto is_layout_error = [](const std::string& reason) {
@@ -929,7 +929,7 @@ TEST_F(TokenSecurity, PoppingABlockAlsoRewindsItsTokenState)
   std::string reason;
   {
     db_wtxn_guard guard(&db);
-    ASSERT_TRUE(apply_tokens_from_block(db, top_height, {registration_tx, make_tx(1)}, &reason)) << reason;
+    ASSERT_TRUE(apply_tokens_from_block(db, top_height, {registration_tx, make_tx(1)}, feature::PRIVACY_TOKENS, &reason)) << reason;
     guard.stop();
   }
   token_consensus_state state{};
@@ -968,8 +968,8 @@ TEST_F(TokenSecurity, BlockAllowsOneRegisterMintOrUpdatePerToken)
   // Ownership transfer followed by a mint signed by the previous owner.
   {
     std::unordered_set<crypto::token_id> seen;
-    ASSERT_TRUE(check_block_token_op_exclusivity(make_tx(update), seen, reason)) << reason;
-    EXPECT_FALSE(check_block_token_op_exclusivity(make_tx(mint), seen, reason));
+    ASSERT_TRUE(check_block_token_op_exclusivity(make_tx(update), seen, reason, feature::PRIVACY_TOKENS)) << reason;
+    EXPECT_FALSE(check_block_token_op_exclusivity(make_tx(mint), seen, reason, feature::PRIVACY_TOKENS));
     EXPECT_NE(reason.find("more than one"), std::string::npos) << reason;
   }
   // Every ordered pair of register/mint/update on one token is rejected.
@@ -978,16 +978,16 @@ TEST_F(TokenSecurity, BlockAllowsOneRegisterMintOrUpdatePerToken)
     {
       SCOPED_TRACE(std::to_string(first) + "," + std::to_string(second));
       std::unordered_set<crypto::token_id> seen;
-      ASSERT_TRUE(check_block_token_op_exclusivity(make_tx(first), seen, reason)) << reason;
-      EXPECT_FALSE(check_block_token_op_exclusivity(make_tx(second), seen, reason));
+      ASSERT_TRUE(check_block_token_op_exclusivity(make_tx(first), seen, reason, feature::PRIVACY_TOKENS)) << reason;
+      EXPECT_FALSE(check_block_token_op_exclusivity(make_tx(second), seen, reason, feature::PRIVACY_TOKENS));
     }
   // Burn is exempt, as in the mempool, and a different token is unaffected.
   {
     std::unordered_set<crypto::token_id> seen;
-    ASSERT_TRUE(check_block_token_op_exclusivity(make_tx(mint), seen, reason)) << reason;
-    EXPECT_TRUE(check_block_token_op_exclusivity(make_tx(burn), seen, reason)) << reason;
-    EXPECT_TRUE(check_block_token_op_exclusivity(make_tx(burn), seen, reason)) << reason;
-    EXPECT_TRUE(check_block_token_op_exclusivity(make_tx(reg), seen, reason)) << reason;
+    ASSERT_TRUE(check_block_token_op_exclusivity(make_tx(mint), seen, reason, feature::PRIVACY_TOKENS)) << reason;
+    EXPECT_TRUE(check_block_token_op_exclusivity(make_tx(burn), seen, reason, feature::PRIVACY_TOKENS)) << reason;
+    EXPECT_TRUE(check_block_token_op_exclusivity(make_tx(burn), seen, reason, feature::PRIVACY_TOKENS)) << reason;
+    EXPECT_TRUE(check_block_token_op_exclusivity(make_tx(reg), seen, reason, feature::PRIVACY_TOKENS)) << reason;
   }
   // A native transaction carries no token operation.
   {
@@ -995,7 +995,7 @@ TEST_F(TokenSecurity, BlockAllowsOneRegisterMintOrUpdatePerToken)
     transaction native{};
     native.version = txversion::v4_tx_types;
     native.type = txtype::standard;
-    EXPECT_TRUE(check_block_token_op_exclusivity(native, seen, reason)) << reason;
+    EXPECT_TRUE(check_block_token_op_exclusivity(native, seen, reason, feature::PRIVACY_TOKENS)) << reason;
     EXPECT_TRUE(seen.empty());
   }
 }
@@ -1090,15 +1090,13 @@ TEST_F(TokenSecurity, OperationsCarryOnlyTheirOwnFields)
 
 // Releases from before the privacy-token fork do not know the two token
 // tx_extra tags: they accept a standard tx carrying them and read every field
-// of that extra as absent. Until the fork an upgraded node must do the same,
-// or the two releases disagree on the tx and on the block that contains it.
+// of that extra as absent. Read under a pre-fork version, an upgraded node must
+// do the same, or the two releases disagree on the tx and on the block that
+// contains it.
 TEST_F(TokenSecurity, TokenFieldsInTxExtraAreInertBeforeTheFork)
 {
-  struct restore_flag
-  {
-    const bool was = token_tx_extra_fields_enabled();
-    ~restore_flag() { set_token_tx_extra_fields_enabled(was); }
-  } restore;
+  constexpr hf pre_fork = hf::hf21_bulletproof_plus;
+  constexpr hf post_fork = feature::PRIVACY_TOKENS;
 
   for (const bool collateral : {false, true})
   {
@@ -1114,29 +1112,26 @@ TEST_F(TokenSecurity, TokenFieldsInTxExtraAreInertBeforeTheFork)
 
     // Before the fork: not a reason to reject, and the whole extra reads as
     // unparseable, so the burn a pre-fork release cannot see is not seen here.
-    set_token_tx_extra_fields_enabled(false);
     EXPECT_FALSE(tx_has_privacy_token_content(tx));
     std::string reason;
-    EXPECT_TRUE(validate_tx_token_operations_against_db(db, tx, reason, hf::hf21_bulletproof_plus)) << reason;
+    EXPECT_TRUE(validate_tx_token_operations_against_db(db, tx, reason, pre_fork)) << reason;
     std::vector<tx_extra_field> fields;
-    EXPECT_FALSE(parse_tx_extra(tx.extra, fields));
+    EXPECT_FALSE(parse_tx_extra(tx.extra, fields, pre_fork));
     EXPECT_TRUE(fields.empty());
-    EXPECT_EQ(get_burned_amount_from_tx_extra(tx.extra), 0u);
+    EXPECT_EQ(get_burned_amount_from_tx_extra(tx.extra, pre_fork), 0u);
     tx_extra_token_descriptor_operation op{};
-    EXPECT_FALSE(get_token_descriptor_operation_from_tx_extra(tx.extra, op));
+    EXPECT_FALSE(get_token_descriptor_operation_from_tx_extra(tx.extra, op, pre_fork));
 
     // From the fork on the fields are read normally, and a token operation
     // outside a token tx type is rejected by the token rules.
-    set_token_tx_extra_fields_enabled(true);
-    EXPECT_TRUE(parse_tx_extra(tx.extra, fields));
+    EXPECT_TRUE(parse_tx_extra(tx.extra, fields, post_fork));
     EXPECT_EQ(fields.size(), 2u);
-    EXPECT_EQ(get_burned_amount_from_tx_extra(tx.extra), 12345u);
+    EXPECT_EQ(get_burned_amount_from_tx_extra(tx.extra, post_fork), 12345u);
     if (!collateral)
-      EXPECT_FALSE(validate_tx_token_operations_against_db(db, tx, reason, feature::PRIVACY_TOKENS));
+      EXPECT_FALSE(validate_tx_token_operations_against_db(db, tx, reason, post_fork));
   }
 
   // What a pre-fork release cannot parse is still rejected before the fork.
-  set_token_tx_extra_fields_enabled(false);
   for (size_t kind = 0; kind < 4; ++kind)
     EXPECT_TRUE(tx_has_privacy_token_content(make_tx(kind))) << kind;
   transaction with_token_output{};
@@ -1145,10 +1140,11 @@ TEST_F(TokenSecurity, TokenFieldsInTxExtraAreInertBeforeTheFork)
   with_token_output.vout.push_back(tx_out{0, tx_out_zyphora{}});
   EXPECT_TRUE(tx_has_privacy_token_content(with_token_output));
 
-  // An extra without token fields is unaffected by the switch.
+  // An extra without token fields reads the same under either version.
   std::vector<uint8_t> plain;
   ASSERT_TRUE(add_burned_amount_to_tx_extra(plain, 7));
-  EXPECT_EQ(get_burned_amount_from_tx_extra(plain), 7u);
+  EXPECT_EQ(get_burned_amount_from_tx_extra(plain, pre_fork), 7u);
+  EXPECT_EQ(get_burned_amount_from_tx_extra(plain, post_fork), 7u);
 }
 
 // The TDO's token_id and amount_commitment, and the zyphora outputs'
@@ -1203,7 +1199,7 @@ TEST_F(TokenSecurity, MalformedPointsAreRejectedWithoutThrowing)
     auto& z = std::get<tx_out_zyphora>(mtx.vout[1].target);
     std::memcpy(z.amount_commitment.data, not_a_point.bytes, sizeof(not_a_point.bytes));
   });
-  EXPECT_NO_THROW(EXPECT_FALSE(rct::verTokenProofs(malformed.tx, malformed.rings, malformed.token_id_rings, reason)) << reason);
+  EXPECT_NO_THROW(EXPECT_FALSE(rct::verTokenProofs(malformed.tx, malformed.rings, malformed.token_id_rings, reason, feature::PRIVACY_TOKENS)) << reason);
   EXPECT_FALSE(passed_balance_step(reason)) << reason;
 }
 
@@ -1263,7 +1259,7 @@ TEST(TokenOutputLimit, TooManyOutputsRejectedBeforeAnyProofIsRead)
   };
   auto over_limit = [](const transaction& tx) {
     std::string reason;
-    EXPECT_FALSE(rct::verTokenProofs(tx, {}, {}, reason)); // no proofs: fails either way
+    EXPECT_FALSE(rct::verTokenProofs(tx, {}, {}, reason, feature::PRIVACY_TOKENS)); // no proofs: fails either way
     return reason.find("too many outputs") != std::string::npos;
   };
   EXPECT_TRUE(over_limit(make(0, max + 1)));

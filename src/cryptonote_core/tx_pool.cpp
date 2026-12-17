@@ -169,7 +169,7 @@ namespace cryptonote
     else if (tx.type == txtype::key_image_unlock)
     {
       tx_extra_tx_key_image_unlock unlock;
-      if (!cryptonote::get_field_from_tx_extra(tx.extra, unlock))
+      if (!cryptonote::get_field_from_tx_extra(tx.extra, unlock, version))
       {
         MERROR("Could not get key image unlock from tx: " << get_transaction_hash(tx) << ", tx to add is possibly invalid, rejecting");
         return true;
@@ -183,7 +183,7 @@ namespace cryptonote
           continue;
 
         tx_extra_tx_key_image_unlock pool_unlock;
-        if (!cryptonote::get_field_from_tx_extra(pool_tx.extra, pool_unlock))
+        if (!cryptonote::get_field_from_tx_extra(pool_tx.extra, pool_unlock, version))
         {
           LOG_PRINT_L1("Could not get key image unlock from tx: " << get_transaction_hash(tx) << ", possibly corrupt tx in the pool");
           return true;
@@ -200,7 +200,7 @@ namespace cryptonote
     else if (tx.type == txtype::beldex_name_system)
     {
       tx_extra_beldex_name_system data;
-      if (!cryptonote::get_field_from_tx_extra(tx.extra, data))
+      if (!cryptonote::get_field_from_tx_extra(tx.extra, data, version))
       {
         MERROR("Could not get acquire name master from tx: " << get_transaction_hash(tx) << ", tx to add is possibly invalid, rejecting");
         return true;
@@ -214,7 +214,7 @@ namespace cryptonote
           continue;
 
         tx_extra_beldex_name_system pool_data;
-        if (!cryptonote::get_field_from_tx_extra(pool_tx.extra, pool_data))
+        if (!cryptonote::get_field_from_tx_extra(pool_tx.extra, pool_data, version))
         {
           LOG_PRINT_L1("Could not get acquire name master from tx: " << get_transaction_hash(tx) << ", possibly corrupt tx in the pool");
           return true;
@@ -250,7 +250,7 @@ namespace cryptonote
       // enforces this in validate_token_transaction_fees), so reject any other
       // count now, after a single O(n) parse.
       std::vector<cryptonote::tx_extra_field> extra_fields;
-      if (!cryptonote::parse_tx_extra(tx.extra, extra_fields))
+      if (!cryptonote::parse_tx_extra(tx.extra, extra_fields, version))
       {
         MERROR("Could not parse tx_extra for token tx: " << get_transaction_hash(tx) << ", rejecting");
         return true;
@@ -333,11 +333,11 @@ namespace cryptonote
       if(!opts.kept_by_block && hf_version  >= hf::hf18_bns)
       {
         crypto::public_key mnode_key;
-        if (!cryptonote::get_master_node_pubkey_from_tx_extra(tx.extra, mnode_key))
+        if (!cryptonote::get_master_node_pubkey_from_tx_extra(tx.extra, mnode_key, hf_version))
           return false;
 
         cryptonote::tx_extra_tx_key_image_unlock unlock;
-        if (!cryptonote::get_field_from_tx_extra(tx.extra, unlock))
+        if (!cryptonote::get_field_from_tx_extra(tx.extra, unlock, hf_version))
           return false;
 
         uint64_t block_height = m_blockchain.get_current_blockchain_height();
@@ -377,7 +377,7 @@ namespace cryptonote
 
     uint64_t fee, burned;
 
-    if (!get_tx_miner_fee(tx, fee, hf_version >= feature::FEE_BURNING, &burned))
+    if (!get_tx_miner_fee(tx, fee, hf_version, &burned))
     {
       // This code is a bit convoluted: the above sets `fee`, and returns false for a pre-ringct tx
       // with a too-low fee, but for ringct (v2+) txes it just sets `fee` but doesn't check it and
@@ -459,7 +459,7 @@ namespace cryptonote
     {
       std::vector<cryptonote::tx_extra_field> extra_fields;
       size_t token_op_count = 0;
-      if (cryptonote::parse_tx_extra(tx.extra, extra_fields))
+      if (cryptonote::parse_tx_extra(tx.extra, extra_fields, hf_version))
         for (const auto &field : extra_fields)
           if (std::get_if<cryptonote::tx_extra_token_descriptor_operation>(&field))
             ++token_op_count;
@@ -1113,8 +1113,12 @@ namespace cryptonote
     // the whole extra on every call, so the old per-operation while-loop was O(n^2)
     // in the number of fields -- a tx packed with minimal token fields could stall
     // the pool here under lock. Iterate the parsed vector instead.
+    //
+    // Read under the newest rules, here and in unindex_token_ops: this is pool bookkeeping, and the
+    // two must agree on a tx's operations even when the version changes while it is pooled, or
+    // entries leak. Only token tx types are indexed, and those cannot exist before the fork.
     std::vector<cryptonote::tx_extra_field> extra_fields;
-    if (!cryptonote::parse_tx_extra(tx.extra, extra_fields))
+    if (!cryptonote::parse_tx_extra(tx.extra, extra_fields, hf_max))
       return;
     for (const auto &field : extra_fields)
     {
@@ -1136,9 +1140,9 @@ namespace cryptonote
     // Parse tx_extra ONCE (same O(n^2) hazard as index_token_ops). This runs
     // while removing a tx from the pool, including for block-delivered txs that
     // were stored without a validated input check, so a stuffed extra must not
-    // be able to stall removal under lock.
+    // be able to stall removal under lock. Newest rules, as in index_token_ops.
     std::vector<cryptonote::tx_extra_field> extra_fields;
-    if (!cryptonote::parse_tx_extra(tx.extra, extra_fields))
+    if (!cryptonote::parse_tx_extra(tx.extra, extra_fields, hf_max))
       return;
     for (const auto &field : extra_fields)
     {
@@ -1150,6 +1154,53 @@ namespace cryptonote
       if (it != m_pending_token_ops.end() && it->second == txid)
         m_pending_token_ops.erase(it);
     }
+  }
+  //---------------------------------------------------------------------------------
+  void tx_memory_pool::recompute_fees(hf version)
+  {
+    m_fee_version = version;
+
+    // Collect first: the pool table must not be written while it is being walked.
+    std::vector<std::pair<crypto::hash, txpool_tx_meta_t>> changed;
+    m_blockchain.for_all_txpool_txes([&changed, version](const crypto::hash &txid, const txpool_tx_meta_t &meta, const cryptonote::blobdata *bd) {
+      cryptonote::transaction tx;
+      uint64_t fee = 0;
+      // A tx whose fee cannot be determined keeps its cached value: nothing that decides
+      // consensus reads it, and block validation rejects such a tx in its own right.
+      if (bd && parse_and_validate_tx_base_from_blob(*bd, tx) && get_tx_miner_fee(tx, fee, version) && fee != meta.fee)
+      {
+        changed.emplace_back(txid, meta);
+        changed.back().second.fee = fee;
+      }
+      return true;
+    }, true);
+    if (changed.empty())
+      return;
+
+    LockedTXN lock(m_blockchain);
+    for (const auto &[txid, meta] : changed)
+    {
+      try
+      {
+        m_blockchain.update_txpool_tx(txid, meta);
+      }
+      catch (const std::exception &e)
+      {
+        MERROR("Failed to update the fee of txpool tx " << txid << ": " << e.what());
+        continue;
+      }
+      // The fee is part of the sort key, so the entry is replaced, not edited.
+      auto sorted_it = find_tx_in_sorted_container(txid);
+      if (sorted_it != m_txs_by_fee_and_receive_time.end())
+      {
+        const bool non_standard_tx = std::get<0>(sorted_it->first);
+        m_txs_by_fee_and_receive_time.erase(sorted_it);
+        m_txs_by_fee_and_receive_time.emplace(std::tuple<bool, double, std::time_t>(non_standard_tx, meta.fee / (double)(meta.weight ? meta.weight : 1), meta.receive_time), txid);
+      }
+    }
+    lock.commit();
+    ++m_cookie;
+    LOG_PRINT_L1("Recomputed the fees of " << changed.size() << " txpool txes under hard fork version " << static_cast<int>(version));
   }
   //---------------------------------------------------------------------------------
   bool tx_memory_pool::token_op_in_pool(const crypto::token_id &token_id, const crypto::hash &exclude,
@@ -1610,6 +1661,8 @@ namespace cryptonote
     std::unique_lock lock{m_transactions_lock};
     m_input_cache.clear();
     m_parsed_tx_cache.clear();
+    if (const hf next = m_blockchain.get_network_version(); next != m_fee_version)
+      recompute_fees(next);
 
     std::vector<transaction> pool_txs;
     get_transactions(pool_txs);
@@ -1730,7 +1783,7 @@ namespace cryptonote
         if (!evict && pool_tx.type == txtype::register_privacy_token)
         {
           tx_extra_collateral_lock coll_lock;
-          if (get_collateral_lock_from_tx_extra(pool_tx.extra, coll_lock) &&
+          if (get_collateral_lock_from_tx_extra(pool_tx.extra, coll_lock, blk.major_version) &&
               coll_lock.output_index < pool_tx.vout.size())
           {
             const uint64_t unlock_height = pool_tx.get_unlock_time(coll_lock.output_index);
@@ -1777,6 +1830,8 @@ namespace cryptonote
     std::unique_lock lock{m_transactions_lock};
     m_input_cache.clear();
     m_parsed_tx_cache.clear();
+    if (const hf next = m_blockchain.get_network_version(); next != m_fee_version)
+      recompute_fees(next);
     return true;
   }
   //------------------------------------------------------------------
@@ -2182,6 +2237,16 @@ end:
         LOG_PRINT_L2("  key images already seen");
         continue;
       }
+      // What the block will pay for this tx, under the version the block is built for. Not
+      // meta.fee: that is cached when the tx arrives, under the rules of the block expected then,
+      // and the burn amount it subtracts is read from tx_extra, which the two versions may read
+      // differently. Block validation computes the fee the same way.
+      uint64_t tx_fee = 0;
+      if (!get_tx_miner_fee(tx, tx_fee, version))
+      {
+        LOG_PRINT_L2("  cannot determine the fee");
+        continue;
+      }
       if (tx.type == txtype::beldex_name_system) {
         // TX validation above has checked that this isn't an BNS buy for a name that is already
         // registered, but it can't check that we don't create such a conflict from trying to
@@ -2193,7 +2258,7 @@ end:
         // (one of the two will just get delayed for a block), and perfectly figuring out
         // whether two might conflict is complicated enough that it's not worth doing here.
         cryptonote::tx_extra_beldex_name_system bns;
-        if (cryptonote::get_field_from_tx_extra(tx.extra, bns) && bns.is_buying()) {
+        if (cryptonote::get_field_from_tx_extra(tx.extra, bns, version) && bns.is_buying()) {
           if (bns_buys.count(bns.name_hash)) {
             LOG_PRINT_L2("  conflicting BNS buy in mempool");
             continue;
@@ -2226,7 +2291,7 @@ end:
         cryptonote::tx_extra_token_descriptor_operation tdo{};
         size_t tdo_index = 0;
         bool conflicting = false;
-        while (cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, tdo, tdo_index++))
+        while (cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, tdo, version, tdo_index++))
         {
           const crypto::token_id tid = cryptonote::get_or_calculate_token_id(tdo);
           if (token_ops_this_block.count(tid))
@@ -2246,7 +2311,7 @@ end:
       // NOTE: Calculate the next block reward for the block producer
       beldex_block_reward_context next_block_reward_context = {};
       next_block_reward_context.height                    = height;
-      next_block_reward_context.fee                       = raw_fee + meta.fee;
+      next_block_reward_context.fee                       = raw_fee + tx_fee;
       const uint64_t candidate_registration_governance_fee =
           registration_governance_fee +
           (is_token_registration ? tokens::fee_for_operation(
@@ -2270,7 +2335,7 @@ end:
       else
       {
         next_reward = next_reward_parts.base_miner + next_reward_parts.miner_fee;
-        assert(next_reward_parts.miner_fee == raw_fee + meta.fee);
+        assert(next_reward_parts.miner_fee == raw_fee + tx_fee);
       }
 
       // If we're getting lower reward tx, don't include this TX
@@ -2282,7 +2347,7 @@ end:
 
       bl.tx_hashes.push_back(sorted_it.second);
       total_weight += meta.weight;
-      raw_fee      += meta.fee;
+      raw_fee      += tx_fee;
       registration_governance_fee = candidate_registration_governance_fee;
       if (pending_bns_buy)
         bns_buys.insert(*pending_bns_buy);
@@ -2434,6 +2499,10 @@ end:
     }
 
     m_cookie = 0;
+
+    // The cached fees were computed when each tx arrived, possibly under the rules of an earlier
+    // version than the next block's (e.g. a node stopped just before a fork).
+    recompute_fees(m_blockchain.get_network_version());
 
     // Ignore deserialization error
     return true;

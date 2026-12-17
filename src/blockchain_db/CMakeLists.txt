@@ -44,4 +44,6 @@ target_link_libraries(blockchain_db
 target_compile_definitions(blockchain_db PRIVATE
     "DEFAULT_DB_TYPE=\"${BLOCKCHAIN_DB}\""
     "BLOCKCHAIN_DB=${BLOCKCHAIN_DB}"
+    # tx_extra must be read under an explicit hard fork version (cryptonote_format_utils.h)
+    BELDEX_CONSENSUS_TX_EXTRA
     )

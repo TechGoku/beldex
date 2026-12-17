@@ -581,7 +581,8 @@ namespace cryptonote
     return get_transaction_weight(tx, blob_size);
   }
   //---------------------------------------------------------------
-  bool get_tx_miner_fee(const transaction& tx, uint64_t & fee, bool burning_enabled, uint64_t *burned)
+  // burning_enabled: subtract the tx_extra burn amount, read under `extra_version`.
+  static bool miner_fee(const transaction& tx, uint64_t& fee, bool burning_enabled, hf extra_version, uint64_t* burned)
   {
     if (burned)
       *burned = 0;
@@ -590,7 +591,7 @@ namespace cryptonote
       fee = tx.rct_signatures.txnFee;
       if (burning_enabled)
       {
-        uint64_t fee_burned = get_burned_amount_from_tx_extra(tx.extra);
+        uint64_t fee_burned = get_burned_amount_from_tx_extra(tx.extra, extra_version);
         fee -= std::min(fee, fee_burned);
         if (burned)
             *burned = fee_burned;
@@ -606,6 +607,16 @@ namespace cryptonote
     return true;
   }
   //---------------------------------------------------------------
+  bool get_tx_miner_fee(const transaction& tx, uint64_t & fee, hf version, uint64_t *burned)
+  {
+    return miner_fee(tx, fee, version >= feature::FEE_BURNING, version, burned);
+  }
+  //---------------------------------------------------------------
+  bool get_tx_miner_fee(const transaction& tx, uint64_t & fee, bool burning_enabled, uint64_t *burned)
+  {
+    return miner_fee(tx, fee, burning_enabled, hf_max, burned);
+  }
+  //---------------------------------------------------------------
   uint64_t get_tx_miner_fee(const transaction& tx, bool burning_enabled)
   {
     uint64_t r = 0;
@@ -614,11 +625,7 @@ namespace cryptonote
     return r;
   }
   //---------------------------------------------------------------
-  static std::atomic<bool> token_tx_extra_fields_enabled_flag{true};
-  void set_token_tx_extra_fields_enabled(bool enabled) { token_tx_extra_fields_enabled_flag = enabled; }
-  bool token_tx_extra_fields_enabled() { return token_tx_extra_fields_enabled_flag; }
-  //---------------------------------------------------------------
-  [[nodiscard]] bool parse_tx_extra(const std::vector<uint8_t>& tx_extra, std::vector<tx_extra_field>& tx_extra_fields)
+  [[nodiscard]] bool parse_tx_extra(const std::vector<uint8_t>& tx_extra, std::vector<tx_extra_field>& tx_extra_fields, hf version)
   {
     tx_extra_fields.clear();
 
@@ -634,9 +641,10 @@ namespace cryptonote
       return false;
     }
 
-    // Before the privacy-token fork, fail exactly where a pre-fork release
-    // fails: on an extra that holds one of the two token fields.
-    if (!token_tx_extra_fields_enabled())
+    // Read under a pre-fork version, fail exactly where a pre-fork release
+    // fails: on an extra that holds one of the two token fields, whatever else
+    // it holds (see "Reading tx_extra" in the header).
+    if (!tx_extra_token_fields_known(version))
     {
       for (const auto& field : tx_extra_fields)
       {
@@ -652,10 +660,10 @@ namespace cryptonote
     return true;
   }
   //---------------------------------------------------------------
-  [[nodiscard]] bool sort_tx_extra(const std::vector<uint8_t>& tx_extra, std::vector<uint8_t> &sorted_tx_extra)
+  [[nodiscard]] bool sort_tx_extra(const std::vector<uint8_t>& tx_extra, std::vector<uint8_t> &sorted_tx_extra, hf version)
   {
     std::vector<tx_extra_field> tx_extra_fields;
-    if (!parse_tx_extra(tx_extra, tx_extra_fields))
+    if (!parse_tx_extra(tx_extra, tx_extra_fields, version))
       return false;
 
     // Sort according to the order of variant alternatives in the variant itself
@@ -675,17 +683,17 @@ namespace cryptonote
     return true;
   }
   //---------------------------------------------------------------
-  crypto::public_key get_tx_pub_key_from_extra(const std::vector<uint8_t>& tx_extra, size_t pk_index)
+  crypto::public_key get_tx_pub_key_from_extra(const std::vector<uint8_t>& tx_extra, hf version, size_t pk_index)
   {
     tx_extra_pub_key pub_key_field;
-    if (get_field_from_tx_extra(tx_extra, pub_key_field, pk_index))
+    if (get_field_from_tx_extra(tx_extra, pub_key_field, version, pk_index))
       return pub_key_field.pub_key;
     return null_pkey;
   }
   //---------------------------------------------------------------
-  crypto::public_key get_tx_pub_key_from_extra(const transaction_prefix& tx_prefix, size_t pk_index)
+  crypto::public_key get_tx_pub_key_from_extra(const transaction_prefix& tx_prefix, hf version, size_t pk_index)
   {
-    return get_tx_pub_key_from_extra(tx_prefix.extra, pk_index);
+    return get_tx_pub_key_from_extra(tx_prefix.extra, version, pk_index);
   }
   //---------------------------------------------------------------
   void add_tagged_data_to_tx_extra(std::vector<uint8_t>& tx_extra, uint8_t tag, std::string_view data)
@@ -695,17 +703,17 @@ namespace cryptonote
     tx_extra.insert(tx_extra.end(), data.begin(), data.end());
   }
   //---------------------------------------------------------------
-  std::vector<crypto::public_key> get_additional_tx_pub_keys_from_extra(const std::vector<uint8_t>& tx_extra)
+  std::vector<crypto::public_key> get_additional_tx_pub_keys_from_extra(const std::vector<uint8_t>& tx_extra, hf version)
   {
     tx_extra_additional_pub_keys additional_pub_keys;
-    if (get_field_from_tx_extra(tx_extra, additional_pub_keys))
+    if (get_field_from_tx_extra(tx_extra, additional_pub_keys, version))
       return additional_pub_keys.data;
     return {};
   }
   //---------------------------------------------------------------
-  std::vector<crypto::public_key> get_additional_tx_pub_keys_from_extra(const transaction_prefix& tx)
+  std::vector<crypto::public_key> get_additional_tx_pub_keys_from_extra(const transaction_prefix& tx, hf version)
   {
-    return get_additional_tx_pub_keys_from_extra(tx.extra);
+    return get_additional_tx_pub_keys_from_extra(tx.extra, version);
   }
   //---------------------------------------------------------------
   static bool add_tx_extra_field_to_tx_extra(std::vector<uint8_t>& tx_extra, tx_extra_field& field)
@@ -766,10 +774,10 @@ namespace cryptonote
     add_tx_extra<tx_extra_master_node_pubkey>(tx_extra, pubkey);
   }
   //---------------------------------------------------------------
-  bool get_master_node_pubkey_from_tx_extra(const std::vector<uint8_t>& tx_extra, crypto::public_key& pubkey)
+  bool get_master_node_pubkey_from_tx_extra(const std::vector<uint8_t>& tx_extra, crypto::public_key& pubkey, hf version)
   {
     tx_extra_master_node_pubkey pk;
-    if (!get_field_from_tx_extra(tx_extra, pk))
+    if (!get_field_from_tx_extra(tx_extra, pk, version))
       return false;
     pubkey = pk.m_master_node_key;
     return true;
@@ -780,10 +788,10 @@ namespace cryptonote
     add_tx_extra<tx_extra_master_node_contributor>(tx_extra, address);
   }
   //---------------------------------------------------------------
-  bool get_tx_secret_key_from_tx_extra(const std::vector<uint8_t>& tx_extra, crypto::secret_key& key)
+  bool get_tx_secret_key_from_tx_extra(const std::vector<uint8_t>& tx_extra, crypto::secret_key& key, hf version)
   {
     tx_extra_tx_secret_key seckey;
-    if (!get_field_from_tx_extra(tx_extra, seckey))
+    if (!get_field_from_tx_extra(tx_extra, seckey, version))
       return false;
     key = seckey.key;
     return true;
@@ -838,10 +846,10 @@ namespace cryptonote
         return result;
     }
     //---------------------------------------------------------------
-    bool get_security_signature_from_tx_extra(const std::vector<uint8_t>& tx_extra, crypto::signature& security_signature)
+    bool get_security_signature_from_tx_extra(const std::vector<uint8_t>& tx_extra, crypto::signature& security_signature, hf version)
     {
         tx_extra_security_signature security_sig_struct;
-        if (!get_field_from_tx_extra(tx_extra, security_sig_struct))
+        if (!get_field_from_tx_extra(tx_extra, security_sig_struct, version))
             return false;
 
         security_signature = security_sig_struct.m_security_signature;
@@ -862,10 +870,10 @@ namespace cryptonote
         return true;
     }
   //---------------------------------------------------------------
-  bool get_master_node_contributor_from_tx_extra(const std::vector<uint8_t>& tx_extra, cryptonote::account_public_address& address)
+  bool get_master_node_contributor_from_tx_extra(const std::vector<uint8_t>& tx_extra, cryptonote::account_public_address& address, hf version)
   {
     tx_extra_master_node_contributor contributor;
-    if (!get_field_from_tx_extra(tx_extra, contributor))
+    if (!get_field_from_tx_extra(tx_extra, contributor, version))
       return false;
     address.m_spend_public_key = contributor.m_spend_public_key;
     address.m_view_public_key = contributor.m_view_public_key;
@@ -917,12 +925,12 @@ namespace cryptonote
   {
     if (hf_version >= hf::hf13_checkpointing) {
       // Look for a new-style state change field:
-      return get_field_from_tx_extra(tx_extra, state_change);
+      return get_field_from_tx_extra(tx_extra, state_change, hf_version);
     }
 
     // v11 or earlier; parse the old style and copy into a new style
     tx_extra_master_node_deregister_old dereg;
-    if (!get_field_from_tx_extra(tx_extra, dereg))
+    if (!get_field_from_tx_extra(tx_extra, dereg, hf_version))
       return false;
 
     state_change = tx_extra_master_node_state_change{
@@ -931,11 +939,11 @@ namespace cryptonote
     return true;
   }
   //---------------------------------------------------------------
-  crypto::public_key get_master_node_winner_from_tx_extra(const std::vector<uint8_t>& tx_extra)
+  crypto::public_key get_master_node_winner_from_tx_extra(const std::vector<uint8_t>& tx_extra, hf version)
   {
     // find corresponding field
     tx_extra_master_node_winner winner;
-    if (get_field_from_tx_extra(tx_extra, winner))
+    if (get_field_from_tx_extra(tx_extra, winner, version))
       return winner.m_master_node_key;
     return crypto::null_pkey;
   }
@@ -1011,10 +1019,10 @@ namespace cryptonote
     return true;
   }
   //---------------------------------------------------------------
-  uint64_t get_burned_amount_from_tx_extra(const std::vector<uint8_t>& tx_extra)
+  uint64_t get_burned_amount_from_tx_extra(const std::vector<uint8_t>& tx_extra, hf version)
   {
     tx_extra_burn burn;
-    if (get_field_from_tx_extra(tx_extra, burn))
+    if (get_field_from_tx_extra(tx_extra, burn, version))
       return burn.amount;
     return 0;
   }
@@ -1027,9 +1035,9 @@ namespace cryptonote
     return result;
   }
   //---------------------------------------------------------------
-  bool get_collateral_lock_from_tx_extra(const std::vector<uint8_t>& tx_extra, tx_extra_collateral_lock& lock)
+  bool get_collateral_lock_from_tx_extra(const std::vector<uint8_t>& tx_extra, tx_extra_collateral_lock& lock, hf version)
   {
-    return get_field_from_tx_extra(tx_extra, lock);
+    return get_field_from_tx_extra(tx_extra, lock, version);
   }
   //---------------------------------------------------------------
   bool add_collateral_lock_to_tx_extra(std::vector<uint8_t>& tx_extra, const tx_extra_collateral_lock& lock)
@@ -1048,9 +1056,9 @@ namespace cryptonote
     return result;
   }
   //---------------------------------------------------------------
-  bool get_token_descriptor_operation_from_tx_extra(const std::vector<uint8_t>& tx_extra, tx_extra_token_descriptor_operation& op, size_t skip)
+  bool get_token_descriptor_operation_from_tx_extra(const std::vector<uint8_t>& tx_extra, tx_extra_token_descriptor_operation& op, hf version, size_t skip)
   {
-    return get_field_from_tx_extra(tx_extra, op, skip);
+    return get_field_from_tx_extra(tx_extra, op, version, skip);
   }
   //---------------------------------------------------------------
   bool tx_has_privacy_token_content(const transaction& tx)
@@ -1067,7 +1075,7 @@ namespace cryptonote
     // input and output variants and proof sections above, none of which such
     // a release can parse. tx.extra is free-form to those releases, so a
     // standard tx carrying token-field bytes there is valid to them and must
-    // be valid here too (see set_token_tx_extra_fields_enabled).
+    // be valid here too (see "Reading tx_extra" in the header).
     return false;
   }
   //---------------------------------------------------------------

@@ -5434,7 +5434,7 @@ void BlockchainLMDB::migrate_0_1()
       if (!parse_and_validate_block_from_blob(bd, b))
         throw0(DB_ERROR("Failed to parse block from blob retrieved from the db"));
 
-      add_transaction(null_hash, std::make_pair(b.miner_tx, tx_to_blob(b.miner_tx)));
+      add_transaction(null_hash, std::make_pair(b.miner_tx, tx_to_blob(b.miner_tx)), b.major_version);
       for (unsigned int j = 0; j<b.tx_hashes.size(); j++) {
         transaction tx;
         hk.mv_data = &b.tx_hashes[j];
@@ -5444,7 +5444,7 @@ void BlockchainLMDB::migrate_0_1()
         bd.assign(reinterpret_cast<char*>(v.mv_data), v.mv_size);
         if (!parse_and_validate_tx_from_blob(bd, tx))
           throw0(DB_ERROR("Failed to parse tx from blob retrieved from the db"));
-        add_transaction(null_hash, std::make_pair(std::move(tx), bd), &b.tx_hashes[j]);
+        add_transaction(null_hash, std::make_pair(std::move(tx), bd), b.major_version, &b.tx_hashes[j]);
         result = mdb_cursor_del(c_txs, 0);
         if (result)
           throw0(DB_ERROR(lmdb_error("Failed to get record from txs: ", result).c_str()));
@@ -5795,7 +5795,9 @@ void BlockchainLMDB::migrate_3_4()
             continue;
 
           crypto::secret_key secret_tx_key;
-          if (!cryptonote::get_tx_secret_key_from_tx_extra(tx.extra, secret_tx_key))
+          // A database this old was written by a release from before the privacy-token fork, so
+          // every block in it is pre-fork and is read under the pre-fork rules.
+          if (!cryptonote::get_tx_secret_key_from_tx_extra(tx.extra, secret_tx_key, cryptonote::hf::hf21_bulletproof_plus))
             continue;
 
           std::vector<std::vector<uint64_t>> outputs = get_tx_amount_output_indices(tx_index->data.tx_id, 1);

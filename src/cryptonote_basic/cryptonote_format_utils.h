@@ -115,39 +115,48 @@ namespace cryptonote
     add_tx_extra<S>(tx.extra, val);
   }
 
-  bool parse_tx_extra(const std::vector<uint8_t>& tx_extra, std::vector<tx_extra_field>& tx_extra_fields);
+  // ---- Reading tx_extra ------------------------------------------------------------------------
+  //
+  // Which fields a tx_extra holds depends on the hard fork version it is read under. Releases from
+  // before the privacy-token fork do not know the token descriptor operation and collateral lock
+  // tags and fail to parse any tx_extra holding one, so to them every field of such an extra is
+  // absent. Every release must read a pre-fork block that way, so a transaction is read under the
+  // version of the block that holds it (for a pool transaction: the version of the next block),
+  // never under the node's current version. A node replaying pre-fork blocks after the fork, or
+  // checking an alternative block, would otherwise read them differently from the rest of the
+  // network.
+  //
+  // Every reader below takes that version. The overloads without one read every field this
+  // release knows, which is what wallets, RPC display and tools want. They are not declared in
+  // consensus code (the libraries that define BELDEX_CONSENSUS_TX_EXTRA), so that the compiler
+  // rejects any consensus call site that does not say which version it reads under.
 
-  // Whether parse_tx_extra recognises the privacy-token fields (the token
-  // descriptor operation and the collateral lock). A node switches this off
-  // while its chain is before the privacy-token hard fork: nodes released
-  // before that fork do not know those two tags and fail to parse any tx_extra
-  // containing them, so every field of such an extra reads as absent to them.
-  // Parsing the same way keeps both releases in agreement until the fork.
-  // On by default, so wallets, tools and tests are unaffected.
-  void set_token_tx_extra_fields_enabled(bool enabled);
-  bool token_tx_extra_fields_enabled();
-  bool sort_tx_extra(const std::vector<uint8_t>& tx_extra, std::vector<uint8_t>& sorted_tx_extra);
+  // True if a tx_extra read under `version` recognises the privacy-token fields.
+  constexpr bool tx_extra_token_fields_known(hf version) { return version >= feature::PRIVACY_TOKENS; }
+
+  [[nodiscard]] bool parse_tx_extra(const std::vector<uint8_t>& tx_extra, std::vector<tx_extra_field>& tx_extra_fields, hf version);
+  [[nodiscard]] bool sort_tx_extra(const std::vector<uint8_t>& tx_extra, std::vector<uint8_t>& sorted_tx_extra, hf version);
 
   template <typename T>
-  bool get_field_from_tx_extra(const std::vector<uint8_t>& tx_extra, T& field, size_t skip = 0)
+  bool get_field_from_tx_extra(const std::vector<uint8_t>& tx_extra, T& field, hf version, size_t skip = 0)
   {
     std::vector<tx_extra_field> tx_extra_fields;
     return
-      parse_tx_extra(tx_extra, tx_extra_fields) &&
+      parse_tx_extra(tx_extra, tx_extra_fields, version) &&
       find_tx_extra_field_by_type(tx_extra_fields, field, skip);
   }
 
-  crypto::public_key get_tx_pub_key_from_extra(const std::vector<uint8_t>& tx_extra, size_t pk_index = 0);
-  crypto::public_key get_tx_pub_key_from_extra(const transaction_prefix& tx, size_t pk_index = 0);
+  crypto::public_key get_tx_pub_key_from_extra(const std::vector<uint8_t>& tx_extra, hf version, size_t pk_index = 0);
+  crypto::public_key get_tx_pub_key_from_extra(const transaction_prefix& tx, hf version, size_t pk_index = 0);
 
   bool add_master_node_state_change_to_tx_extra(std::vector<uint8_t>& tx_extra, const tx_extra_master_node_state_change& state_change, hf hf_version);
   bool get_master_node_state_change_from_tx_extra(const std::vector<uint8_t>& tx_extra, tx_extra_master_node_state_change& state_change, hf hf_version);
 
-  bool get_master_node_pubkey_from_tx_extra(const std::vector<uint8_t>& tx_extra, crypto::public_key& pubkey);
-  bool get_master_node_contributor_from_tx_extra(const std::vector<uint8_t>& tx_extra, cryptonote::account_public_address& address);
+  bool get_master_node_pubkey_from_tx_extra(const std::vector<uint8_t>& tx_extra, crypto::public_key& pubkey, hf version);
+  bool get_master_node_contributor_from_tx_extra(const std::vector<uint8_t>& tx_extra, cryptonote::account_public_address& address, hf version);
   bool add_master_node_register_to_tx_extra(std::vector<uint8_t>& tx_extra, const std::vector<cryptonote::account_public_address>& addresses, uint64_t portions_for_operator, const std::vector<uint64_t>& portions, uint64_t expiration_timestamp, const crypto::signature& signature);
 
-  bool get_tx_secret_key_from_tx_extra(const std::vector<uint8_t>& tx_extra, crypto::secret_key& key);
+  bool get_tx_secret_key_from_tx_extra(const std::vector<uint8_t>& tx_extra, crypto::secret_key& key, hf version);
   void add_tx_secret_key_to_tx_extra(std::vector<uint8_t>& tx_extra, const crypto::secret_key& key);
   bool add_tx_key_image_proofs_to_tx_extra  (std::vector<uint8_t>& tx_extra, const tx_extra_tx_key_image_proofs& proofs);
   bool add_tx_key_image_unlock_to_tx_extra(std::vector<uint8_t>& tx_extra, const tx_extra_tx_key_image_unlock& unlock);
@@ -155,18 +164,18 @@ namespace cryptonote
   void add_master_node_winner_to_tx_extra(std::vector<uint8_t>& tx_extra, const crypto::public_key& winner);
   void add_master_node_pubkey_to_tx_extra(std::vector<uint8_t>& tx_extra, const crypto::public_key& pubkey);
   void add_master_node_contributor_to_tx_extra(std::vector<uint8_t>& tx_extra, const cryptonote::account_public_address& address);
-  crypto::public_key get_master_node_winner_from_tx_extra(const std::vector<uint8_t>& tx_extra);
+  crypto::public_key get_master_node_winner_from_tx_extra(const std::vector<uint8_t>& tx_extra, hf version);
 
   void add_beldex_name_system_to_tx_extra(std::vector<uint8_t> &tx_extra, tx_extra_beldex_name_system const &entry);
 
   crypto::hash make_security_hash_from(size_t block_height, const block& b);
-  bool get_security_signature_from_tx_extra(const std::vector<uint8_t>& tx_extra, crypto::signature& security_signature);
+  bool get_security_signature_from_tx_extra(const std::vector<uint8_t>& tx_extra, crypto::signature& security_signature, hf version);
   bool add_security_signature_to_tx_extra(std::vector<uint8_t>& tx_extra, const crypto::signature& signature);
 
   void add_beldex_name_system_to_tx_extra(std::vector<uint8_t> &tx_extra, tx_extra_beldex_name_system const &entry);
 
-  std::vector<crypto::public_key> get_additional_tx_pub_keys_from_extra(const std::vector<uint8_t>& tx_extra);
-  std::vector<crypto::public_key> get_additional_tx_pub_keys_from_extra(const transaction_prefix& tx);
+  std::vector<crypto::public_key> get_additional_tx_pub_keys_from_extra(const std::vector<uint8_t>& tx_extra, hf version);
+  std::vector<crypto::public_key> get_additional_tx_pub_keys_from_extra(const transaction_prefix& tx, hf version);
   bool add_additional_tx_pub_keys_to_extra(std::vector<uint8_t>& tx_extra, const std::vector<crypto::public_key>& additional_pub_keys);
   bool add_extra_nonce_to_tx_extra(std::vector<uint8_t>& tx_extra, const blobdata& extra_nonce);
   bool remove_field_from_tx_extra(std::vector<uint8_t>& tx_extra, size_t variant_index);
@@ -179,11 +188,11 @@ namespace cryptonote
   bool get_payment_id_from_tx_extra_nonce(const blobdata& extra_nonce, crypto::hash& payment_id);
   bool get_encrypted_payment_id_from_tx_extra_nonce(const blobdata& extra_nonce, crypto::hash8& payment_id);
   bool add_burned_amount_to_tx_extra(std::vector<uint8_t>& tx_extra, uint64_t burn);
-  uint64_t get_burned_amount_from_tx_extra(const std::vector<uint8_t>& tx_extra);
-  bool get_collateral_lock_from_tx_extra(const std::vector<uint8_t>& tx_extra, tx_extra_collateral_lock& lock);
+  uint64_t get_burned_amount_from_tx_extra(const std::vector<uint8_t>& tx_extra, hf version);
+  bool get_collateral_lock_from_tx_extra(const std::vector<uint8_t>& tx_extra, tx_extra_collateral_lock& lock, hf version);
   bool add_collateral_lock_to_tx_extra(std::vector<uint8_t>& tx_extra, const tx_extra_collateral_lock& lock);
   bool add_token_descriptor_operation_to_tx_extra(std::vector<uint8_t>& tx_extra, const tx_extra_token_descriptor_operation& op);
-  bool get_token_descriptor_operation_from_tx_extra(const std::vector<uint8_t>& tx_extra, tx_extra_token_descriptor_operation& op, size_t skip = 0);
+  bool get_token_descriptor_operation_from_tx_extra(const std::vector<uint8_t>& tx_extra, tx_extra_token_descriptor_operation& op, hf version, size_t skip = 0);
   bool tx_has_privacy_token_content(const transaction& tx);
   // True if the tx carries token inputs, outputs, signatures or proofs in a tx type that must not
   // have them. Only standard transfers and the four token operation types may; every other type
@@ -221,8 +230,34 @@ namespace cryptonote
   std::optional<subaddress_receive_info> is_out_to_acc_precomp(const std::unordered_map<crypto::public_key, subaddress_index>& subaddresses, const crypto::public_key& out_key, const crypto::key_derivation& derivation, const std::vector<crypto::key_derivation>& additional_derivations, size_t output_index, hw::device &hwdev);
   bool lookup_acc_outs(const account_keys& acc, const transaction& tx, const crypto::public_key& tx_pub_key, const std::vector<crypto::public_key>& additional_tx_public_keys, std::vector<size_t>& outs, uint64_t& money_transfered);
   bool lookup_acc_outs(const account_keys& acc, const transaction& tx, std::vector<size_t>& outs, uint64_t& money_transfered);
+  // The part of a tx's fee that goes to the block producer, under the rules of `version`: from
+  // feature::FEE_BURNING the tx_extra burn amount (read under `version`) is subtracted.
+  bool get_tx_miner_fee(const transaction& tx, uint64_t & fee, hf version, uint64_t *burned = nullptr);
+
+#ifndef BELDEX_CONSENSUS_TX_EXTRA
+  // Readers that recognise every field this release knows (the newest rules). For wallets, RPC
+  // display and tools only: consensus code must read under the version of the block holding the
+  // tx (see "Reading tx_extra" above), and does not see these.
+  inline bool parse_tx_extra(const std::vector<uint8_t>& tx_extra, std::vector<tx_extra_field>& tx_extra_fields) { return parse_tx_extra(tx_extra, tx_extra_fields, hf_max); }
+  inline bool sort_tx_extra(const std::vector<uint8_t>& tx_extra, std::vector<uint8_t>& sorted_tx_extra) { return sort_tx_extra(tx_extra, sorted_tx_extra, hf_max); }
+  template <typename T>
+  bool get_field_from_tx_extra(const std::vector<uint8_t>& tx_extra, T& field, size_t skip = 0) { return get_field_from_tx_extra(tx_extra, field, hf_max, skip); }
+  inline crypto::public_key get_tx_pub_key_from_extra(const std::vector<uint8_t>& tx_extra, size_t pk_index = 0) { return get_tx_pub_key_from_extra(tx_extra, hf_max, pk_index); }
+  inline crypto::public_key get_tx_pub_key_from_extra(const transaction_prefix& tx, size_t pk_index = 0) { return get_tx_pub_key_from_extra(tx, hf_max, pk_index); }
+  inline bool get_master_node_pubkey_from_tx_extra(const std::vector<uint8_t>& tx_extra, crypto::public_key& pubkey) { return get_master_node_pubkey_from_tx_extra(tx_extra, pubkey, hf_max); }
+  inline bool get_master_node_contributor_from_tx_extra(const std::vector<uint8_t>& tx_extra, cryptonote::account_public_address& address) { return get_master_node_contributor_from_tx_extra(tx_extra, address, hf_max); }
+  inline bool get_tx_secret_key_from_tx_extra(const std::vector<uint8_t>& tx_extra, crypto::secret_key& key) { return get_tx_secret_key_from_tx_extra(tx_extra, key, hf_max); }
+  inline crypto::public_key get_master_node_winner_from_tx_extra(const std::vector<uint8_t>& tx_extra) { return get_master_node_winner_from_tx_extra(tx_extra, hf_max); }
+  inline bool get_security_signature_from_tx_extra(const std::vector<uint8_t>& tx_extra, crypto::signature& security_signature) { return get_security_signature_from_tx_extra(tx_extra, security_signature, hf_max); }
+  inline std::vector<crypto::public_key> get_additional_tx_pub_keys_from_extra(const std::vector<uint8_t>& tx_extra) { return get_additional_tx_pub_keys_from_extra(tx_extra, hf_max); }
+  inline std::vector<crypto::public_key> get_additional_tx_pub_keys_from_extra(const transaction_prefix& tx) { return get_additional_tx_pub_keys_from_extra(tx, hf_max); }
+  inline uint64_t get_burned_amount_from_tx_extra(const std::vector<uint8_t>& tx_extra) { return get_burned_amount_from_tx_extra(tx_extra, hf_max); }
+  inline bool get_collateral_lock_from_tx_extra(const std::vector<uint8_t>& tx_extra, tx_extra_collateral_lock& lock) { return get_collateral_lock_from_tx_extra(tx_extra, lock, hf_max); }
+  inline bool get_token_descriptor_operation_from_tx_extra(const std::vector<uint8_t>& tx_extra, tx_extra_token_descriptor_operation& op, size_t skip = 0) { return get_token_descriptor_operation_from_tx_extra(tx_extra, op, hf_max, skip); }
+  // The miner fee with the burn read under the newest rules, subtracted only when burning_enabled.
   bool get_tx_miner_fee(const transaction& tx, uint64_t & fee, bool burning_enabled, uint64_t *burned = nullptr);
   uint64_t get_tx_miner_fee(const transaction& tx, bool burning_enabled);
+#endif
   bool generate_key_image_helper(const account_keys& ack, const std::unordered_map<crypto::public_key, subaddress_index>& subaddresses, const crypto::public_key& out_key, const crypto::public_key& tx_public_key, const std::vector<crypto::public_key>& additional_tx_public_keys, size_t real_output_index, keypair& in_ephemeral, crypto::key_image& ki, hw::device &hwdev);
   bool generate_key_image_helper_precomp(const account_keys& ack, const crypto::public_key& out_key, const crypto::key_derivation& recv_derivation, size_t real_output_index, const subaddress_index& received_index, keypair& in_ephemeral, crypto::key_image& ki, hw::device &hwdev);
   void get_blob_hash(const std::string_view blob, crypto::hash& res);

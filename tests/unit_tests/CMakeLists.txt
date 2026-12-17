@@ -96,6 +96,7 @@ add_executable(unit_tests
   token_collateral_lock.cpp
   token_list_paged.cpp
   token_wallet_priority.cpp
+  tx_extra_rules.cpp
   wallet_scan_error.cpp
   wallet_transfer_view.cpp
   unbound.cpp
@@ -149,5 +150,5 @@ set_property(TARGET test_notifier PROPERTY FOLDER "tests")
 # A focused entry point for security CI; these also run in the full unit suite.
 add_test(NAME token_security
   COMMAND unit_tests --data-dir "${TEST_DATA_DIR}"
-    --gtest_filter=TokenSecurity.*:TokenProofs.*:TokenOutputIndex.*:TokenPool.*:TokenCoinbase.*)
+    --gtest_filter=TokenSecurity.*:TokenProofs.*:TokenOutputIndex.*:TokenPool.*:TokenCoinbase.*:tx_extra_rules.*)
 set_tests_properties(token_security PROPERTIES LABELS "security;tokens")

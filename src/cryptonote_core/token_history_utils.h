@@ -46,10 +46,11 @@ bool apply_token_operation_to_state(const crypto::token_id& token_id, const tx_e
                                     token_consensus_state& state, std::string& reason);
 bool validate_token_transaction_fees(const transaction& tx, hf hf_version, network_type nettype, std::string& reason);
 bool load_token_state(BlockchainDB& db, const crypto::token_id& token_id, token_consensus_state& state, std::string& reason);
-bool apply_tokens_from_block(BlockchainDB& db, uint64_t height, const std::vector<transaction>& txs, std::string* reason = nullptr);
+// hf_version: the version of the block at `height`; its txs' tx_extra is read under it.
+bool apply_tokens_from_block(BlockchainDB& db, uint64_t height, const std::vector<transaction>& txs, hf hf_version, std::string* reason = nullptr);
 bool rewind_tokens_for_height(BlockchainDB& db, uint64_t height, std::string* reason = nullptr);
 bool pop_block_and_rewind_tokens(BlockchainDB& db, block& blk, std::vector<transaction>& txs, std::string* reason = nullptr);
-bool check_block_token_op_exclusivity(const transaction& tx, std::unordered_set<crypto::token_id>& seen, std::string& reason);
+bool check_block_token_op_exclusivity(const transaction& tx, std::unordered_set<crypto::token_id>& seen, std::string& reason, hf hf_version);
 // hf_version gates the HF22 fan-out rule (a register with non-zero supply must
 // produce >= MIN_TOKEN_MINT_OUTPUTS tx_out_zyphora outputs; mint is exempt).
 bool validate_tx_token_operations_against_db(BlockchainDB& db, const transaction& tx,

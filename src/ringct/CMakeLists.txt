@@ -44,6 +44,8 @@ target_link_libraries(ringct_basic
 add_library(ringct
   rctSigs.cpp
   )
+# tx_extra must be read under an explicit hard fork version (cryptonote_format_utils.h)
+target_compile_definitions(ringct PRIVATE BELDEX_CONSENSUS_TX_EXTRA)
 target_link_libraries(ringct
   PUBLIC
     common

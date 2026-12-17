@@ -713,7 +713,6 @@ bool Blockchain::init(BlockchainDB* db, sqlite3 *bns_db, const network_type nett
     if (!update_next_cumulative_weight_limit())
       return false;
   }
-  update_token_tx_extra_parsing();
 
   if (bns_db && !m_bns_db.init(this, nettype, bns_db))
   {
@@ -934,7 +933,6 @@ block Blockchain::pop_block_from_blockchain()
   m_blocks_txs_check.clear();
 
   CHECK_AND_ASSERT_THROW_MES(update_next_cumulative_weight_limit(), "Error updating next cumulative weight limit");
-  update_token_tx_extra_parsing();
   m_tx_pool.on_blockchain_dec();
   invalidate_block_template_cache();
   return popped_block;
@@ -957,7 +955,6 @@ bool Blockchain::reset_and_set_genesis_block(const block& b)
   add_new_block(b, bvc, nullptr /*checkpoint*/);
   if (!update_next_cumulative_weight_limit())
     return false;
-  update_token_tx_extra_parsing();
   return bvc.m_added_to_main_chain && !bvc.m_verifivation_failed;
 }
 //------------------------------------------------------------------
@@ -3095,12 +3092,6 @@ hf Blockchain::get_network_version(std::optional<uint64_t> height) const {
 }
 
 //------------------------------------------------------------------
-void Blockchain::update_token_tx_extra_parsing()
-{
-  // The version the next block (and so the pool) is validated under.
-  cryptonote::set_token_tx_extra_fields_enabled(get_network_version() >= feature::PRIVACY_TOKENS);
-}
-//------------------------------------------------------------------
 void Blockchain::flush_invalid_blocks()
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
@@ -4068,7 +4059,7 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
       }
 
       std::string token_proof_reason;
-      if (!rct::verTokenProofs(tx, pubkeys, token_id_rings, token_proof_reason))
+      if (!rct::verTokenProofs(tx, pubkeys, token_id_rings, token_proof_reason, hf_version))
       {
         MERROR_VER("Failed to verify token proofs: " << token_proof_reason);
         tvc.m_invalid_input = true;
@@ -4114,7 +4105,7 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
     }
     else if (tx.type == txtype::coin_burn)
     {
-      const uint64_t burn = cryptonote::get_burned_amount_from_tx_extra(tx.extra);
+      const uint64_t burn = cryptonote::get_burned_amount_from_tx_extra(tx.extra, hf_version);
       const uint64_t fee  = tx.rct_signatures.txnFee;
       if (burn == 0 || burn > fee)
       {
@@ -4148,7 +4139,7 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
         const uint64_t max_collateral_unlock_height = tokens::registration_collateral_max_unlock_height(chain_height);
 
         cryptonote::tx_extra_collateral_lock coll_lock;
-        if (!cryptonote::get_collateral_lock_from_tx_extra(tx.extra, coll_lock))
+        if (!cryptonote::get_collateral_lock_from_tx_extra(tx.extra, coll_lock, hf_version))
         {
           tvc.m_verbose_error = "Token registration missing tx_extra_collateral_lock";
           MERROR_VER("Failed to validate Token TX reason: " << tvc.m_verbose_error);
@@ -4289,7 +4280,7 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
     else if (tx.type == txtype::key_image_unlock)
     {
       cryptonote::tx_extra_tx_key_image_unlock unlock;
-      if (!cryptonote::get_field_from_tx_extra(tx.extra, unlock))
+      if (!cryptonote::get_field_from_tx_extra(tx.extra, unlock, hf_version))
       {
         MERROR("TX extra didn't have key image unlock in the tx_extra");
         return false;
@@ -4968,6 +4959,11 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
   }
   auto t1_elapsed = std::chrono::steady_clock::now() - t1;
 
+  // The version this block is validated under (basic_block_checks has checked that the block
+  // declares it). Everything below that reads a tx's tx_extra or depends on the rules reads under
+  // this, never under a value cached when the tx entered the pool.
+  const hf blk_hf = get_network_version();
+
   struct
   {
     std::chrono::nanoseconds verify_pow_time;
@@ -5116,11 +5112,11 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
     t_checktx += std::chrono::steady_clock::now() - cc;
 
     // Gather and validate token descriptor operations carried in tx.extra.
-    if (get_network_version() >= feature::PRIVACY_TOKENS)
+    if (blk_hf >= feature::PRIVACY_TOKENS)
     {
       {
         std::string exclusivity_reason;
-        if (!check_block_token_op_exclusivity(tx, exclusive_token_ops, exclusivity_reason))
+        if (!check_block_token_op_exclusivity(tx, exclusive_token_ops, exclusivity_reason, blk_hf))
         {
           MERROR_VER("Block with id: " << id << " rejected at tx " << tx_id << ": " << exclusivity_reason);
           bvc.m_verifivation_failed = true;
@@ -5131,7 +5127,7 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
 
       size_t op_index = 0;
       tx_extra_token_descriptor_operation op{};
-      while (cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, op, op_index++))
+      while (cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, op, blk_hf, op_index++))
       {
         std::string op_validation_reason;
         if (!validate_token_descriptor_operation(op, op_validation_reason))
@@ -5177,10 +5173,22 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
       }
     }
 
+    // The pool caches each tx's miner fee in its metadata when the tx arrives, read under the
+    // rules of the block it was then expected in. The fee depends on the burn amount in tx_extra,
+    // which this block's version may read differently, so it is computed again here, as a node
+    // that first sees the tx in this block computes it. This also covers checkpointed blocks,
+    // whose txs skip check_tx_inputs.
+    if (!get_tx_miner_fee(tx, fee, blk_hf))
+    {
+      MGINFO_RED("Block with id: " << id << " has a transaction (id: " << tx_id << ") whose fee cannot be determined");
+      bvc.m_verifivation_failed = true;
+      return_tx_to_pool(txs);
+      return false;
+    }
     fee_summary += fee;
-    if (tx.type == txtype::register_privacy_token && get_network_version() >= feature::PRIVACY_TOKENS)
+    if (tx.type == txtype::register_privacy_token && blk_hf >= feature::PRIVACY_TOKENS)
       registration_governance_fee_summary += tokens::fee_for_operation(
-          get_network_version(), token_descriptor_operation_type::register_token, m_nettype).governance_amount;
+          blk_hf, token_descriptor_operation_type::register_token, m_nettype).governance_amount;
     cumulative_block_weight += tx_weight;
   }
 
@@ -5189,7 +5197,7 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
   auto vmt = std::chrono::steady_clock::now();
   uint64_t base_reward = 0;
   uint64_t already_generated_coins = chain_height ? m_db->get_block_already_generated_coins(chain_height - 1) : 0;
-  if(!validate_miner_transaction(bl, cumulative_block_weight, fee_summary, base_reward, already_generated_coins, get_network_version(), registration_governance_fee_summary))
+  if(!validate_miner_transaction(bl, cumulative_block_weight, fee_summary, base_reward, already_generated_coins, blk_hf, registration_governance_fee_summary))
   {
     MGINFO_RED("Block " << (chain_height - 1) << " with id: " << id << " has incorrect miner transaction");
     bvc.m_verifivation_failed = true;
@@ -5305,9 +5313,6 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
     MGINFO_RED("Failed to update next cumulative weight limit");
     return false;
   }
-  update_token_tx_extra_parsing();
-
-  const hf blk_hf = get_network_version(new_height - 1);
 
   // Persist validated token operations once block/tx acceptance has succeeded.
   if (blk_hf >= feature::PRIVACY_TOKENS)
@@ -5316,7 +5321,7 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
     {
       std::string append_reason;
       CHECK_AND_ASSERT_MES(
-          apply_tokens_from_block(*m_db, new_height - 1, only_txs, &append_reason),
+          apply_tokens_from_block(*m_db, new_height - 1, only_txs, blk_hf, &append_reason),
           false,
           "Failed to persist token operation(s): " << append_reason);
     }
@@ -5521,7 +5526,8 @@ bool Blockchain::add_new_block(const block& bl, block_verification_context& bvc,
     if (hf_version >= hf::hf12_security_signature and !POS_block){
         crypto::signature security_signature;
         const bool has_security_signature = cryptonote::get_security_signature_from_tx_extra(bl.miner_tx.extra,
-                                                                                             security_signature);
+                                                                                             security_signature,
+                                                                                             hf_version);
         if (has_security_signature) {
             uint64_t height = cryptonote::get_block_height(bl);
             const std::string pkey_string = "96069fc5b64e6d1b017f533f8189b8f198dfef5bf436b7b34877fef27c434b1b";

@@ -461,13 +461,11 @@ int import_from_file(cryptonote::core& core, const fs::path& import_file_path, u
             // Replay them here, or the imported database holds indexed token
             // outputs while the registry says the tokens do not exist.
             const uint64_t block_height = h - 1;
-            if (core.get_blockchain_storage().get_network_version(block_height) >= feature::PRIVACY_TOKENS)
+            const hf block_hf = core.get_blockchain_storage().get_network_version(block_height);
+            if (block_hf >= feature::PRIVACY_TOKENS)
             {
-              // Token tx_extra fields only parse while this is on; the verified
-              // path flips it when block acceptance crosses the fork.
-              set_token_tx_extra_fields_enabled(true);
               std::string token_reason;
-              if (!apply_tokens_from_block(core.get_blockchain_storage().get_db(), block_height, archived_txs, &token_reason))
+              if (!apply_tokens_from_block(core.get_blockchain_storage().get_db(), block_height, archived_txs, block_hf, &token_reason))
                 throw std::runtime_error("failed to apply token operations: " + token_reason);
             }
           }

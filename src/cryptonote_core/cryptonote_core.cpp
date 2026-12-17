@@ -1943,10 +1943,11 @@ namespace cryptonote
       unsigned long long tx_fee_amount = 0ULL;
       for (const auto& tx: txs)
       {
-        tx_fee_amount += static_cast<unsigned long long>(get_tx_miner_fee(tx, b.major_version >= feature::FEE_BURNING));
-        if (b.major_version >= feature::FEE_BURNING)
+        uint64_t tx_fee = 0, tx_burned = 0;
+        if (get_tx_miner_fee(tx, tx_fee, b.major_version, &tx_burned))
         {
-          burnt_beldex += static_cast<unsigned long long>(get_burned_amount_from_tx_extra(tx.extra));
+          tx_fee_amount += static_cast<unsigned long long>(tx_fee);
+          burnt_beldex += static_cast<unsigned long long>(tx_burned);
         }
       }
 

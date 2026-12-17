@@ -75,7 +75,7 @@ void BlockchainDB::pop_block()
   pop_block(blk, txs);
 }
 
-void BlockchainDB::add_transaction(const crypto::hash& blk_hash, const std::pair<transaction, blobdata>& txp, const crypto::hash* tx_hash_ptr, const crypto::hash* tx_prunable_hash_ptr)
+void BlockchainDB::add_transaction(const crypto::hash& blk_hash, const std::pair<transaction, blobdata>& txp, hf hf_version, const crypto::hash* tx_hash_ptr, const crypto::hash* tx_prunable_hash_ptr)
 {
   const transaction &tx = txp.first;
 
@@ -102,7 +102,7 @@ void BlockchainDB::add_transaction(const crypto::hash& blk_hash, const std::pair
 
     crypto::secret_key secret_tx_key;
     cryptonote::account_public_address address;
-    if (get_tx_secret_key_from_tx_extra(tx.extra, secret_tx_key) && get_master_node_contributor_from_tx_extra(tx.extra, address))
+    if (get_tx_secret_key_from_tx_extra(tx.extra, secret_tx_key, hf_version) && get_master_node_contributor_from_tx_extra(tx.extra, address, hf_version))
       has_blacklisted_outputs = true;
   }
 
@@ -233,7 +233,7 @@ uint64_t BlockchainDB::add_block( const std::pair<block, blobdata>& blck
   started = std::chrono::steady_clock::now();
 
   uint64_t num_rct_outs = 0;
-  add_transaction(blk_hash, std::make_pair(blk.miner_tx, tx_to_blob(blk.miner_tx)));
+  add_transaction(blk_hash, std::make_pair(blk.miner_tx, tx_to_blob(blk.miner_tx)), blk.major_version);
   if (blk.miner_tx.version >= cryptonote::txversion::v2_ringct)
     num_rct_outs += blk.miner_tx.vout.size();
 
@@ -242,7 +242,7 @@ uint64_t BlockchainDB::add_block( const std::pair<block, blobdata>& blck
   for (const std::pair<transaction, blobdata>& tx : txs)
   {
     tx_hash = blk.tx_hashes[tx_i];
-    add_transaction(blk_hash, tx, &tx_hash);
+    add_transaction(blk_hash, tx, blk.major_version, &tx_hash);
     for (const auto &vout: tx.first.vout)
     {
       if (vout.amount == 0)

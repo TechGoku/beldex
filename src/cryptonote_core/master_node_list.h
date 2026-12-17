@@ -761,8 +761,10 @@ namespace master_nodes
     crypto::secret_key                             tx_key;
     std::vector<master_node_info::contribution_t> locked_contributions;
   };
-  bool tx_get_staking_components            (cryptonote::transaction_prefix const &tx_prefix, staking_components *contribution, crypto::hash const &txid);
-  bool tx_get_staking_components            (cryptonote::transaction const &tx, staking_components *contribution);
+  // hf_version: the version of the block holding the tx (for a pool tx, of the next block); the
+  // tx_extra is read under it (see "Reading tx_extra" in cryptonote_format_utils.h).
+  bool tx_get_staking_components            (cryptonote::transaction_prefix const &tx_prefix, staking_components *contribution, crypto::hash const &txid, cryptonote::hf hf_version);
+  bool tx_get_staking_components            (cryptonote::transaction const &tx, staking_components *contribution, cryptonote::hf hf_version);
   bool tx_get_staking_components_and_amounts(cryptonote::network_type nettype, cryptonote::hf hf_version, cryptonote::transaction const &tx, uint64_t block_height, staking_components *contribution);
 
   struct contributor_args_t
@@ -775,7 +777,7 @@ namespace master_nodes
   };
 
   bool     is_registration_tx   (cryptonote::network_type nettype, cryptonote::hf hf_version, const cryptonote::transaction& tx, uint64_t block_timestamp, uint64_t block_height, uint32_t index, crypto::public_key& key, master_node_info& info);
-  bool     reg_tx_extract_fields(const cryptonote::transaction& tx, contributor_args_t &contributor_args, uint64_t& expiration_timestamp, crypto::public_key& master_node_key, crypto::signature& signature, crypto::public_key& tx_pub_key);
+  bool     reg_tx_extract_fields(const cryptonote::transaction& tx, contributor_args_t &contributor_args, uint64_t& expiration_timestamp, crypto::public_key& master_node_key, crypto::signature& signature, cryptonote::hf hf_version);
   uint64_t offset_testing_quorum_height(quorum_type type, uint64_t height);
 
   contributor_args_t convert_registration_args(cryptonote::network_type nettype,

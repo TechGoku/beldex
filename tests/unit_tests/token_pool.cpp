@@ -3,6 +3,7 @@
 #include "cryptonote_core/cryptonote_core.h"
 #include "cryptonote_core/tx_pool.h"
 #include "cryptonote_core/uptime_proof.h"
+#include "common/lock.h"
 #include "blockchain_db/lmdb/db_lmdb.h"
 #include "cryptonote_basic/token_descriptor_operation_utils.h"
 #include "cryptonote_core/token_history_utils.h"
@@ -43,6 +44,19 @@ struct tx_pool_test_access
   {
     pool.get_flash_hashes_and_mined_heights();
   }
+  static void recompute_fees(tx_memory_pool& pool, hf version)
+  {
+    auto locks = tools::unique_locks(pool.m_transactions_lock, pool.m_blockchain);
+    pool.recompute_fees(version);
+  }
+  // The fee per weight the pool orders `id` by, or -1 if it is not indexed.
+  static double indexed_fee_per_weight(const tx_memory_pool& pool, const crypto::hash& id)
+  {
+    for (const auto& entry : pool.m_txs_by_fee_and_receive_time)
+      if (entry.second == id)
+        return std::get<1>(entry.first);
+    return -1;
+  }
 };
 }
 namespace {
@@ -79,10 +93,6 @@ protected:
     const test_options options{{{hf::hf1, 0, 0, 0}}, 0};
     ASSERT_TRUE(chain.init(db, nullptr, FAKECHAIN, true, &options));
     ASSERT_TRUE(pool.init(0));
-    // The fixture chain sits at hf1, where a node reads the token tx_extra
-    // fields as absent (as pre-fork releases do). These tests put token txs
-    // straight into the pool as if the fork were active, so read them.
-    set_token_tx_extra_fields_enabled(true);
   }
   void TearDown() override
   {
@@ -90,6 +100,7 @@ protected:
     fakechain_hardforks = saved_forks;
     fs::remove_all(path);
   }
+  static constexpr uint64_t FEE = 10000 * beldex::COIN;
   transaction tx(size_t kind, unsigned token, uint64_t nonce)
   {
     tx_extra_token_descriptor_operation registration{};
@@ -112,7 +123,16 @@ protected:
     result.unlock_time = nonce;
     txin_to_key input{};
     input.k_image = rct::rct2ki(rct::scalarmultBase(rct::d2h(nonce)));
+    input.key_offsets = {1};
     result.vin.emplace_back(input);
+    // The fee the template pays comes from the tx itself, not the pool metadata, so the tx
+    // carries it: a minimal RingCT body (no range proofs needed without outputs), sized for one
+    // input with a one-member ring. Spend validation is substituted, so its contents are unused.
+    result.rct_signatures.type = rct::RCTType::Simple;
+    result.rct_signatures.txnFee = FEE;
+    result.rct_signatures.pseudoOuts.resize(1);
+    result.rct_signatures.p.MGs.resize(1);
+    result.rct_signatures.p.MGs[0].ss.assign(1, rct::keyV(2));
     if (!add_token_descriptor_operation_to_tx_extra(result.extra, op))
       throw std::runtime_error("Cannot encode pool fixture");
     return result;
@@ -181,7 +201,7 @@ protected:
   {
     const auto id = get_transaction_hash(tx);
     txpool_tx_meta_t meta{};
-    meta.fee = 10000 * beldex::COIN;
+    meta.fee = FEE;
     meta.weight = 1000;
     meta.receive_time = received;
     meta.relayed = true;
@@ -200,6 +220,37 @@ protected:
     // parsing, fees, weights, token conflicts and the final selection.
     tx_pool_test_access::validated(pool, id);
     return id;
+  }
+  // A standard tx paying `fee`, of which it declares `burn` burned, with a collateral lock field
+  // after the burn: the burn reads as absent before the privacy-token fork (pre-fork releases
+  // cannot parse that extra) and as present from it.
+  transaction burning_tx(uint64_t nonce, uint64_t fee, uint64_t burn)
+  {
+    transaction result = tx(0, 1, nonce);
+    result.type = txtype::standard;
+    result.extra.clear();
+    result.rct_signatures.txnFee = fee;
+    if (!add_burned_amount_to_tx_extra(result.extra, burn) ||
+        !add_collateral_lock_to_tx_extra(result.extra, tx_extra_collateral_lock{}))
+      throw std::runtime_error("Cannot encode burning tx");
+    return result;
+  }
+  // The reward of a template built for `version`.
+  uint64_t template_reward(hf version)
+  {
+    block result{};
+    size_t weight;
+    uint64_t fee, reward, governance;
+    if (!pool.fill_block_template(result, 300000, beldex::COIN, weight, fee, reward, version, 100, governance))
+      throw std::runtime_error("Cannot build test template");
+    return reward;
+  }
+  uint64_t meta_fee(const crypto::hash& id)
+  {
+    txpool_tx_meta_t meta;
+    if (!db->get_txpool_tx_meta(id, meta))
+      throw std::runtime_error("tx not in the pool");
+    return meta.fee;
   }
   block block_template()
   {
@@ -411,3 +462,37 @@ TEST_F(TokenPool, UnverifiedOperationDoesNotHoldThePendingSlot)
   }
 }
 } // namespace
+
+// Path A of the tx_extra parse-rule report: the fee the pool caches for a tx
+// when it arrives was read under the rules of the block expected then. The
+// block template must pay what the block it builds will be validated with,
+// computed from the tx under that block's version, not the cached value.
+TEST_F(TokenPool, TemplatePaysTheFeeUnderItsOwnVersion)
+{
+  constexpr uint64_t F = 30 * beldex::COIN, BURN = 2 * beldex::COIN;
+  const auto id = insert(burning_tx(1, F + BURN, BURN), 1, /*verified=*/true, /*kept_by_block=*/false);
+  // The fixture chain is at hf1: no burn is subtracted under its rules.
+  ASSERT_EQ(meta_fee(id), F + BURN);
+
+  EXPECT_EQ(template_reward(hf::hf21_bulletproof_plus), F + BURN);
+  EXPECT_EQ(template_reward(feature::PRIVACY_TOKENS), F);
+}
+
+// The cached fees follow the next block's version, also for a tx that arrived
+// under another one, and the fee order is rebuilt with them.
+TEST_F(TokenPool, CachedFeesAreRecomputedWhenTheVersionChanges)
+{
+  constexpr uint64_t F = 30 * beldex::COIN, BURN = 2 * beldex::COIN;
+  const auto id = insert(burning_tx(1, F + BURN, BURN), 1, /*verified=*/true, /*kept_by_block=*/false);
+  ASSERT_EQ(meta_fee(id), F + BURN);
+  txpool_tx_meta_t meta;
+  ASSERT_TRUE(db->get_txpool_tx_meta(id, meta));
+
+  tx_pool_test_access::recompute_fees(pool, feature::PRIVACY_TOKENS);
+  EXPECT_EQ(meta_fee(id), F);
+  EXPECT_DOUBLE_EQ(tx_pool_test_access::indexed_fee_per_weight(pool, id), F / (double)meta.weight);
+
+  tx_pool_test_access::recompute_fees(pool, hf::hf21_bulletproof_plus);
+  EXPECT_EQ(meta_fee(id), F + BURN);
+  EXPECT_DOUBLE_EQ(tx_pool_test_access::indexed_fee_per_weight(pool, id), (F + BURN) / (double)meta.weight);
+}

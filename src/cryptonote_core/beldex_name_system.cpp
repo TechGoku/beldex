@@ -1241,7 +1241,7 @@ bool name_system_db::validate_bns_tx(hf hf_version, uint64_t blockchain_height, 
     if (check_condition(tx.type != cryptonote::txtype::beldex_name_system, reason, tx, ", uses wrong tx type, expected=", cryptonote::txtype::beldex_name_system))
       return false;
 
-    if (check_condition(!cryptonote::get_field_from_tx_extra(tx.extra, bns_extra), reason, tx, ", didn't have beldex name service in the tx_extra"))
+    if (check_condition(!cryptonote::get_field_from_tx_extra(tx.extra, bns_extra, hf_version), reason, tx, ", didn't have beldex name service in the tx_extra"))
       return false;
   }
 
@@ -1340,7 +1340,7 @@ bool name_system_db::validate_bns_tx(hf hf_version, uint64_t blockchain_height, 
   // Burn Validation
   // -----------------------------------------------------------------------------------------------
   {
-    uint64_t burn                = cryptonote::get_burned_amount_from_tx_extra(tx.extra);
+    uint64_t burn                = cryptonote::get_burned_amount_from_tx_extra(tx.extra, hf_version);
 
     uint64_t const burn_required = (bns_extra.is_buying() || bns_extra.is_renewing())
     ? burn_needed(hf_version, bns_extra.mapping_years)

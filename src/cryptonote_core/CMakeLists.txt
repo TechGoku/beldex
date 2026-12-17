@@ -59,6 +59,9 @@ target_link_libraries(cryptonote_core
     systemd
     extra)
 
+# Consensus code must read tx_extra under an explicit hard fork version: this hides the readers
+# that assume the newest rules (see "Reading tx_extra" in cryptonote_format_utils.h).
+target_compile_definitions(cryptonote_core PRIVATE BELDEX_CONSENSUS_TX_EXTRA)
 if(PER_BLOCK_CHECKPOINT)
   target_compile_definitions(cryptonote_core PUBLIC PER_BLOCK_CHECKPOINT)
   target_link_libraries(cryptonote_core PUBLIC blocks)

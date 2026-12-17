@@ -1939,7 +1939,8 @@ namespace rct {
     bool verTokenProofs(const cryptonote::transaction& tx,
                         const rct::ctkeyM& pubkeys,
                         const std::vector<rct::keyV>& token_id_rings,
-                        std::string& reason)
+                        std::string& reason,
+                        cryptonote::hf hf_version)
     {
       try {
         // A tx with token outputs may have at most
@@ -2051,10 +2052,10 @@ namespace rct {
 
             {
                 cryptonote::tx_extra_token_descriptor_operation tdo{};
-                if (cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, tdo, 0))
+                if (cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, tdo, hf_version, 0))
                 {
                     cryptonote::tx_extra_token_descriptor_operation tdo2{};
-                    if (cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, tdo2, 1))
+                    if (cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, tdo2, hf_version, 1))
                     {
                         reason = "a token transaction must carry exactly one token descriptor operation";
                         return false;
@@ -2208,7 +2209,7 @@ namespace rct {
         if (tx.type == cryptonote::txtype::register_privacy_token || tx.type == cryptonote::txtype::mint_token)
         {
             cryptonote::tx_extra_token_descriptor_operation tdo{};
-            if (!cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, tdo))
+            if (!cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, tdo, hf_version))
             {
                 reason = "mint tx is missing its token_descriptor_operation in tx.extra";
                 return false;
@@ -2342,7 +2343,7 @@ namespace rct {
             if (tx.type == cryptonote::txtype::burn_token)
             {
                 cryptonote::tx_extra_token_descriptor_operation tdo{};
-                if (!cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, tdo))
+                if (!cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, tdo, hf_version))
                 {
                     reason = "burn tx is missing its token_descriptor_operation in tx.extra";
                     return false;
@@ -2365,7 +2366,7 @@ namespace rct {
                 // actually enter circulation, even when a mint/register tx also
                 // spends token inputs.
                 cryptonote::tx_extra_token_descriptor_operation tdo{};
-                if (!cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, tdo))
+                if (!cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, tdo, hf_version))
                 {
                     reason = "mint tx is missing its token_descriptor_operation in tx.extra";
                     return false;
@@ -2445,7 +2446,7 @@ namespace rct {
                 if (!tag_set && (tx.type == cryptonote::txtype::register_privacy_token || tx.type == cryptonote::txtype::mint_token))
                 {
                     cryptonote::tx_extra_token_descriptor_operation tdo{};
-                    if (!cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, tdo))
+                    if (!cryptonote::get_token_descriptor_operation_from_tx_extra(tx.extra, tdo, hf_version))
                     {
                         reason = "mint tx is missing its token_descriptor_operation in tx.extra";
                         return false;

@@ -293,12 +293,12 @@ namespace master_nodes
     return false;
   }
 
-  bool reg_tx_extract_fields(const cryptonote::transaction& tx, contributor_args_t &contributor_args, uint64_t& expiration_timestamp, crypto::public_key& master_node_key, crypto::signature& signature)
+  bool reg_tx_extract_fields(const cryptonote::transaction& tx, contributor_args_t &contributor_args, uint64_t& expiration_timestamp, crypto::public_key& master_node_key, crypto::signature& signature, hf hf_version)
   {
     cryptonote::tx_extra_master_node_register registration;
-    if (!get_field_from_tx_extra(tx.extra, registration))
+    if (!get_field_from_tx_extra(tx.extra, registration, hf_version))
       return false;
-    if (!cryptonote::get_master_node_pubkey_from_tx_extra(tx.extra, master_node_key))
+    if (!cryptonote::get_master_node_pubkey_from_tx_extra(tx.extra, master_node_key, hf_version))
       return false;
 
     if (registration.m_public_spend_keys.size() != registration.m_public_view_keys.size()
@@ -425,17 +425,17 @@ namespace master_nodes
     return money_transferred;
   }
 
-  bool tx_get_staking_components(cryptonote::transaction_prefix const &tx, staking_components *contribution, crypto::hash const &txid)
+  bool tx_get_staking_components(cryptonote::transaction_prefix const &tx, staking_components *contribution, crypto::hash const &txid, hf hf_version)
   {
     staking_components contribution_unused_ = {};
     if (!contribution) contribution = &contribution_unused_;
-    if (!cryptonote::get_master_node_pubkey_from_tx_extra(tx.extra, contribution->master_node_pubkey))
+    if (!cryptonote::get_master_node_pubkey_from_tx_extra(tx.extra, contribution->master_node_pubkey, hf_version))
       return false; // Is not a contribution TX don't need to check it.
 
-    if (!cryptonote::get_master_node_contributor_from_tx_extra(tx.extra, contribution->address))
+    if (!cryptonote::get_master_node_contributor_from_tx_extra(tx.extra, contribution->address, hf_version))
       return false;
 
-    if (!cryptonote::get_tx_secret_key_from_tx_extra(tx.extra, contribution->tx_key))
+    if (!cryptonote::get_tx_secret_key_from_tx_extra(tx.extra, contribution->tx_key, hf_version))
     {
       LOG_PRINT_L1("TX: There was a master node contributor but no secret key in the tx extra for tx: " << txid);
       return false;
@@ -444,9 +444,9 @@ namespace master_nodes
     return true;
   }
 
-  bool tx_get_staking_components(cryptonote::transaction const &tx, staking_components *contribution)
+  bool tx_get_staking_components(cryptonote::transaction const &tx, staking_components *contribution, hf hf_version)
   {
-      bool result = tx_get_staking_components(tx, contribution, cryptonote::get_transaction_hash(tx));
+      bool result = tx_get_staking_components(tx, contribution, cryptonote::get_transaction_hash(tx), hf_version);
       return result;
   }
 
@@ -459,7 +459,7 @@ namespace master_nodes
     staking_components contribution_unused_ = {};
     if (!contribution) contribution = &contribution_unused_;
 
-    if (!tx_get_staking_components(tx, contribution))
+    if (!tx_get_staking_components(tx, contribution, hf_version))
       return false;
 
     // A cryptonote transaction is constructed as follows
@@ -500,7 +500,7 @@ namespace master_nodes
       // would be generated, when they want to spend it in the future.
 
       cryptonote::tx_extra_tx_key_image_proofs key_image_proofs;
-      if (!get_field_from_tx_extra(tx.extra, key_image_proofs))
+      if (!get_field_from_tx_extra(tx.extra, key_image_proofs, hf_version))
       {
         LOG_PRINT_L1("TX: Didn't have key image proofs in the tx_extra, rejected on height: " << block_height << " for tx: " << cryptonote::get_transaction_hash(tx));
         stake_decoded = false;
@@ -819,7 +819,7 @@ namespace master_nodes
   bool master_node_list::state_t::process_key_image_unlock_tx(cryptonote::network_type nettype, uint64_t block_height, const cryptonote::transaction &tx,hf version)
   {
     crypto::public_key mnode_key;
-    if (!cryptonote::get_master_node_pubkey_from_tx_extra(tx.extra, mnode_key))
+    if (!cryptonote::get_master_node_pubkey_from_tx_extra(tx.extra, mnode_key, version))
       return false;
 
     auto it = master_nodes_infos.find(mnode_key);
@@ -836,7 +836,7 @@ namespace master_nodes
     }
 
     cryptonote::tx_extra_tx_key_image_unlock unlock;
-    if (!cryptonote::get_field_from_tx_extra(tx.extra, unlock))
+    if (!cryptonote::get_field_from_tx_extra(tx.extra, unlock, version))
     {
       LOG_PRINT_L1("Unlock TX: Didn't have key image unlock in the tx_extra, rejected on height: "
                    << block_height << " for tx: " << cryptonote::get_transaction_hash(tx));
@@ -899,7 +899,7 @@ namespace master_nodes
     uint64_t expiration_timestamp{0};
     crypto::signature signature;
 
-    if (!reg_tx_extract_fields(tx, contributor_args, expiration_timestamp, master_node_key, signature))
+    if (!reg_tx_extract_fields(tx, contributor_args, expiration_timestamp, master_node_key, signature, hf_version))
       return false;
 
     try
@@ -1142,7 +1142,7 @@ namespace master_nodes
       return false;
     }
 
-    if (!cryptonote::get_tx_secret_key_from_tx_extra(tx.extra, stake.tx_key))
+    if (!cryptonote::get_tx_secret_key_from_tx_extra(tx.extra, stake.tx_key, hf_version))
     {
       LOG_PRINT_L1("TX: Failed to get tx secret key from contribution received on height: "  << block_height << " for tx: " << cryptonote::get_transaction_hash(tx));
       return false;
@@ -2029,7 +2029,7 @@ namespace master_nodes
     // TX's included in the block were applied
     //   i.e. before any deregistrations, registrations, decommissions, recommissions.
     //
-    crypto::public_key winner_pubkey = cryptonote::get_master_node_winner_from_tx_extra(block.miner_tx.extra);
+    crypto::public_key winner_pubkey = cryptonote::get_master_node_winner_from_tx_extra(block.miner_tx.extra, hf_version);
     if (hf_version >= hf::hf17_POS)
     {
       std::vector<crypto::hash> entropy = get_POS_entropy_for_next_block(db, block.prev_id, block.POS.round);
@@ -2435,7 +2435,7 @@ namespace master_nodes
     // adjusted base reward post hardfork 10).
     payout const block_leader = m_state.get_block_leader();
     {
-      auto const check_block_leader_pubkey = cryptonote::get_master_node_winner_from_tx_extra(miner_tx.extra);
+      auto const check_block_leader_pubkey = cryptonote::get_master_node_winner_from_tx_extra(miner_tx.extra, hf_version);
       if (block_leader.key != check_block_leader_pubkey)
       {
         throw std::runtime_error{fmt::format("Master node reward winner is incorrect! Expected {}, block has {} " , block_leader.key , check_block_leader_pubkey)};

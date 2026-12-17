@@ -716,8 +716,11 @@ namespace cryptonote
     }
 
     // if we have a stealth payment id, find it and encrypt it with the tx key now
+    //
+    // Building a tx reads back fields this function (or its caller) just wrote, so the tx_extra
+    // reads in construct_tx_with_tx_key use the newest rules, not the consensus rules of a block.
     std::vector<tx_extra_field> tx_extra_fields;
-    if (parse_tx_extra(tx.extra, tx_extra_fields))
+    if (parse_tx_extra(tx.extra, tx_extra_fields, hf_max))
     {
       bool add_dummy_payment_id = true;
 
@@ -1174,7 +1177,7 @@ namespace cryptonote
     if (tx.type == txtype::register_privacy_token || tx.type == txtype::mint_token || tx.type == txtype::burn_token)
     {
       tx_extra_token_descriptor_operation tdo{};
-      if (!get_token_descriptor_operation_from_tx_extra(tx.extra, tdo))
+      if (!get_token_descriptor_operation_from_tx_extra(tx.extra, tdo, hf_max))
       {
         LOG_ERROR("token tx is missing its token_descriptor_operation in tx.extra");
         return false;
@@ -1269,7 +1272,7 @@ namespace cryptonote
       add_additional_tx_pub_keys_to_extra(tx.extra, additional_tx_public_keys);
     }
 
-    if (!sort_tx_extra(tx.extra, tx.extra))
+    if (!sort_tx_extra(tx.extra, tx.extra, hf_max))
       return false;
 
     //check money
