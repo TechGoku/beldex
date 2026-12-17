@@ -16237,8 +16237,18 @@ bool wallet2::check_reserve_proof(const cryptonote::account_public_address &addr
   prefix_data.append(message);
 
   prefix_data += tools::view_guts(address);
+  // A key image with a small-order (torsion) point added still passes
+  // check_key_image_signature, but it can never appear on chain, so the daemon
+  // always reports it unspent. Require every key image to be in the prime-order
+  // subgroup, where the signature pins it to exactly one value per output, and
+  // refuse a key image listed more than once so no output is counted twice.
+  std::unordered_set<crypto::key_image> seen_key_images;
   for (const auto& proof : proofs)
   {
+    if (!(rct::scalarmultKey(rct::ki2rct(proof.key_image), rct::curveOrder()) == rct::identity()))
+      return false;
+    if (!seen_key_images.insert(proof.key_image).second)
+      return false;
     prefix_data += tools::view_guts(proof.key_image);
     txids_hex.push_back(tools::type_to_hex(proof.txid));
   }
