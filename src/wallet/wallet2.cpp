@@ -2436,7 +2436,11 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
       for (const auto& field : extra_fields)
       {
         const auto* tdo = std::get_if<cryptonote::tx_extra_token_descriptor_operation>(&field);
-        if (!tdo || !tdo->field_is_set(cryptonote::token_field_descriptor))
+        // Only a register_token operation derives its token id from the
+        // descriptor. Any other operation names its token id freely, so its
+        // descriptor proves nothing about that token.
+        if (!tdo || tdo->operation_type != cryptonote::token_descriptor_operation_type::register_token
+            || !tdo->field_is_set(cryptonote::token_field_descriptor))
           continue;
         const crypto::token_id token_id = cryptonote::get_or_calculate_token_id(*tdo);
         if (token_id == crypto::null_tid)
