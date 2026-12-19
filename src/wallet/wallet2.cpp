@@ -10813,10 +10813,36 @@ void wallet2::light_wallet_get_outs(std::vector<std::vector<tools::wallet2::get_
     oreq.amounts.push_back(amount_ss.str());
   }
 
+  // HF22: a ring must hold outputs of one kind only -- consensus rejects a
+  // native member in a token ring and a token member in a native ring -- so
+  // tell the server which rings are token rings. One transaction usually needs
+  // both: token inputs for the amount and native inputs for the BDX fee.
+  bool spends_token = false;
+  for (size_t idx: selected_transfers)
+    spends_token |= m_transfers[idx].is_zyphora();
+  if (spends_token)
+  {
+    oreq.token_ids.reserve(selected_transfers.size());
+    for (size_t idx: selected_transfers)
+    {
+      const transfer_details &td = m_transfers[idx];
+      // The server returns rings in the order of the amounts it was sent only
+      // when all of them are equal, which holds when every input is RingCT.
+      THROW_WALLET_EXCEPTION_IF(!td.is_rct(), error::wallet_internal_error,
+          "Light wallet cannot spend privacy token outputs together with pre-RingCT outputs");
+      oreq.token_ids.push_back(td.is_zyphora() ? tools::type_to_hex(td.m_token_id) : std::string{});
+    }
+  }
+
   oreq.count = light_wallet_requested_outputs_count;
   bool r = invoke_http<light_rpc::GET_RANDOM_OUTS>(oreq, ores);
   THROW_WALLET_EXCEPTION_IF(!r, error::no_connection_to_daemon, "get_random_outs");
   THROW_WALLET_EXCEPTION_IF(ores.amount_outs.empty() , error::wallet_internal_error, "No outputs received from light wallet node. Error: " + ores.Error);
+  // Every input asks for amount 0 when tokens are spent, so rings cannot be
+  // told apart by amount: they are matched to inputs by position instead.
+  THROW_WALLET_EXCEPTION_IF(spends_token && ores.amount_outs.size() != selected_transfers.size(), error::wallet_internal_error,
+      "Light wallet node returned " + std::to_string(ores.amount_outs.size()) + " rings for " +
+      std::to_string(selected_transfers.size()) + " inputs");
   // Check if we got enough outputs for each amount
   for(auto& out: ores.amount_outs) {
     const uint64_t out_amount = boost::lexical_cast<uint64_t>(out.amount);
@@ -10826,8 +10852,10 @@ void wallet2::light_wallet_get_outs(std::vector<std::vector<tools::wallet2::get_
 
   MDEBUG("selected transfers size: " << selected_transfers.size());
 
+  size_t input_position = 0;
   for(size_t idx: selected_transfers)
   {
+    const size_t ring_position = input_position++;
     // Create new index
     outs.push_back(std::vector<get_outs_entry>());
     outs.back().reserve(fake_outputs_count + 1);
@@ -10835,7 +10863,21 @@ void wallet2::light_wallet_get_outs(std::vector<std::vector<tools::wallet2::get_
     // add real output first
     const transfer_details &td = m_transfers[idx];
     const uint64_t amount = td.is_rct() ? 0 : td.amount();
-    outs.back().push_back(std::make_tuple(td.m_global_output_index, td.get_public_key(), rct::commit(td.amount(), td.m_mask), crypto::null_tid));
+    // HF22: a token output's commitment is C = amount*T + mask*G (T = its
+    // blinded token id) and is stored in the output; the native formula does
+    // not apply to it. Its blinded token id goes into the ring as well.
+    const bool real_is_token = td.is_zyphora();
+    rct::key real_commitment;
+    crypto::token_id real_blinded_token_id = crypto::null_tid;
+    if (real_is_token)
+    {
+      const auto &zout = var::get<cryptonote::tx_out_zyphora>(td.m_tx.vout[td.m_internal_output_index].target);
+      real_commitment = rct::pk2rct(zout.amount_commitment);
+      real_blinded_token_id = zout.blinded_token_id;
+    }
+    else
+      real_commitment = rct::commit(td.amount(), td.m_mask);
+    outs.back().push_back(std::make_tuple(td.m_global_output_index, td.get_public_key(), real_commitment, real_blinded_token_id));
     MDEBUG("added real output " << tools::type_to_hex(td.get_public_key()));
 
     // Even if the lightwallet server returns random outputs, we pick them randomly.
@@ -10856,6 +10898,13 @@ void wallet2::light_wallet_get_outs(std::vector<std::vector<tools::wallet2::get_
       // Find which random output key to use
       bool found_amount = false;
       size_t amount_key;
+      if (spends_token)
+      {
+        // by position: see the ring count check above
+        amount_key = ring_position;
+        found_amount = boost::lexical_cast<uint64_t>(ores.amount_outs[amount_key].amount) == amount;
+      }
+      else
       for(amount_key = 0; amount_key < ores.amount_outs.size(); ++amount_key)
       {
         if(boost::lexical_cast<uint64_t>(ores.amount_outs[amount_key].amount) == amount) {
@@ -10875,10 +10924,31 @@ void wallet2::light_wallet_get_outs(std::vector<std::vector<tools::wallet2::get_
       THROW_WALLET_EXCEPTION_IF(pkey.size() != 64 || !oxenc::is_hex(pkey), error::wallet_internal_error, "Invalid public_key");
       tools::hex_to_type(ores.amount_outs[amount_key].outputs[i].public_key, tx_public_key);
       const uint64_t global_index = ores.amount_outs[amount_key].outputs[i].global_index;
-      if(!light_wallet_parse_rct_str(ores.amount_outs[amount_key].outputs[i].rct, tx_public_key, 0, mask, rct_commit, false))
+      const bool has_rct_commit = light_wallet_parse_rct_str(ores.amount_outs[amount_key].outputs[i].rct, tx_public_key, 0, mask, rct_commit, false);
+      if(!has_rct_commit)
         rct_commit = rct::zeroCommit(td.amount());
 
-      if (tx_add_fake_output(outs, global_index, tx_public_key, rct_commit, td.m_global_output_index, true)) {
+      // HF22: the decoy's blinded token id, null for a native output. A decoy
+      // of the other kind than the real input would get the transaction
+      // rejected, so it is skipped; too few usable decoys fails below.
+      crypto::token_id decoy_blinded_token_id = crypto::null_tid;
+      const auto& decoy_tid_hex = ores.amount_outs[amount_key].outputs[i].blinded_token_id;
+      if (!decoy_tid_hex.empty())
+      {
+        THROW_WALLET_EXCEPTION_IF(decoy_tid_hex.size() != 64 || !oxenc::is_hex(decoy_tid_hex), error::wallet_internal_error, "Invalid blinded_token_id");
+        tools::hex_to_type(decoy_tid_hex, decoy_blinded_token_id);
+      }
+      const bool decoy_is_token = decoy_blinded_token_id != crypto::null_tid;
+      if (decoy_is_token != real_is_token)
+      {
+        MDEBUG("skipping " << (decoy_is_token ? "token" : "native") << " decoy at index " << global_index << " for a " << (real_is_token ? "token" : "native") << " input");
+        continue;
+      }
+      // a token decoy without its commitment cannot be a ring member
+      if (decoy_is_token && !has_rct_commit)
+        continue;
+
+      if (tx_add_fake_output(outs, global_index, tx_public_key, rct_commit, td.m_global_output_index, true, decoy_blinded_token_id)) {
         MDEBUG("added fake output " << ores.amount_outs[amount_key].outputs[i].public_key);
         MDEBUG("index " << global_index);
       }
@@ -10996,6 +11066,26 @@ void wallet2::get_outs(std::vector<std::vector<tools::wallet2::get_outs_entry>> 
         if (!m_transfers[idx].is_rct() || !has_rct_distribution)
         {
           amounts.push_back(m_transfers[idx].is_rct() ? 0 : m_transfers[idx].amount());
+        }
+      }
+
+      // The histogram fallback picks over the whole amount-0 pool, which holds
+      // both native and token outputs. A decoy of the other kind is visibly
+      // not the real spend, so the fallback must not be used once token
+      // outputs can exist: fail the transfer instead and let the user retry.
+      if (!has_rct_distribution)
+      {
+        THROW_WALLET_EXCEPTION_IF(needs_token_rct_distribution, error::get_output_distribution,
+            "Daemon did not provide the token output distribution; cannot build a token ring");
+        if (needs_native_rct_distribution)
+        {
+          // Before HF22 there are no token outputs, so the fallback cannot mix
+          // and stays available for daemons that do not serve the buckets yet.
+          // An unknown version is treated as HF22: fail closed.
+          const auto hf_version = get_hard_fork_version();
+          THROW_WALLET_EXCEPTION_IF(!hf_version || *hf_version >= hf::hf22_privacy_tokens,
+              error::get_output_distribution,
+              "Daemon did not provide the native output distribution; refusing mixed decoy selection");
         }
       }
 
@@ -12432,6 +12522,9 @@ void wallet2::light_wallet_get_unspent_outs()
   // below are required by openMonero api - but are not used.
   oreq.mixin = 0;
   oreq.use_dust = true;
+  // HF22: ask for token outputs as well; a token transfer spends token outputs
+  // for the amount and native outputs for the fee.
+  oreq.all_tokens = true;
 
 
   bool r = invoke_http<light_rpc::GET_UNSPENT_OUTS>(oreq, ores);
@@ -12518,9 +12611,28 @@ void wallet2::light_wallet_get_unspent_outs()
     td.m_spent = spent;
     td.m_frozen = false;
 
+    // HF22: a privacy-token output is rebuilt as the tx_out_zyphora that is on
+    // chain (public_key is its stealth address), so that spending it uses the
+    // token commitment and the blinded token id.
+    const bool is_token_out = !o.blinded_token_id.empty();
+    cryptonote::tx_out_zyphora zout{};
     tx_out txout;
-    txout.target = txout_to_key(public_key);
-    txout.amount = td.m_amount;
+    if (is_token_out)
+    {
+      THROW_WALLET_EXCEPTION_IF(o.blinded_token_id.size() != 64 || !oxenc::is_hex(o.blinded_token_id), error::wallet_internal_error, "Invalid blinded_token_id field");
+      THROW_WALLET_EXCEPTION_IF(o.amount_commitment.size() != 64 || !oxenc::is_hex(o.amount_commitment), error::wallet_internal_error, "Invalid amount_commitment field");
+      zout.stealth_address = public_key;
+      tools::hex_to_type(o.amount_commitment, zout.amount_commitment);
+      tools::hex_to_type(o.blinded_token_id, zout.blinded_token_id);
+      zout.encrypted_amount = o.encrypted_amount;
+      txout.target = zout;
+      txout.amount = 0;
+    }
+    else
+    {
+      txout.target = txout_to_key(public_key);
+      txout.amount = td.m_amount;
+    }
 
     td.m_tx.vout.resize(td.m_internal_output_index + 1);
     td.m_tx.vout[td.m_internal_output_index] = txout;
@@ -12533,7 +12645,38 @@ void wallet2::light_wallet_get_unspent_outs()
     bool miner_tx = found->second.is_coinbase();
     td.m_tx.unlock_time = found->second.m_unlock_time;
 
-    if (!o.rct.empty())
+    if (is_token_out)
+    {
+      // Decode the amount, token id and masks ourselves rather than trusting
+      // the server: decode_zyphora_output recomputes the commitment
+      // C = amount*T + mask*G and fails on any mismatch.
+      crypto::key_derivation derivation;
+      bool r = crypto::generate_key_derivation(tx_pub_key, get_account().get_keys().m_view_secret_key, derivation);
+      THROW_WALLET_EXCEPTION_IF(!r, error::wallet_internal_error, "Failed to generate key derivation");
+      uint64_t token_amount = 0;
+      crypto::token_id token_id = crypto::null_tid;
+      rct::key amount_mask{}, token_blinding_mask{};
+      r = cryptonote::decode_zyphora_output(get_account().get_keys(), zout, derivation, td.m_internal_output_index,
+          token_amount, token_id, amount_mask, token_blinding_mask);
+      THROW_WALLET_EXCEPTION_IF(!r, error::wallet_internal_error, "Lightwallet: token output commitment mismatch!");
+      THROW_WALLET_EXCEPTION_IF(token_id == crypto::null_tid, error::wallet_internal_error, "Lightwallet: token output decodes to a null token id");
+      THROW_WALLET_EXCEPTION_IF(!o.token_id.empty() && o.token_id != tools::type_to_hex(token_id), error::wallet_internal_error,
+          "Lightwallet: token id mismatch!");
+
+      // Zero-value token outputs are deploy/mint padding, not spendable funds.
+      if (token_amount == 0)
+      {
+        m_transfers.pop_back();
+        continue;
+      }
+
+      td.m_amount = token_amount;
+      td.m_mask = amount_mask;
+      td.m_token_id = token_id;
+      td.m_token_mask = token_blinding_mask;
+      td.m_rct = true;
+    }
+    else if (!o.rct.empty())
     {
       // Coinbase tx's
       if(miner_tx)

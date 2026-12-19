@@ -208,6 +208,8 @@ namespace light_rpc
         uint64_t mixin;
         bool use_dust;
         std::string dust_threshold;
+        // HF22: also return every privacy token's outputs, not only native ones.
+        bool all_tokens = false;
 
         BEGIN_KV_SERIALIZE_MAP()
           KV_SERIALIZE(amount)
@@ -216,6 +218,7 @@ namespace light_rpc
           KV_SERIALIZE(mixin)
           KV_SERIALIZE(use_dust)
           KV_SERIALIZE(dust_threshold)
+          KV_SERIALIZE(all_tokens)
         END_KV_SERIALIZE_MAP()
       };
 
@@ -232,6 +235,14 @@ namespace light_rpc
         std::vector<std::string> spend_key_images;
         uint64_t timestamp;
         uint64_t height;
+        // HF22: sent only for a privacy-token output (all hex, empty for a
+        // native output). With public_key as the stealth address these are the
+        // fields of the on-chain tx_out_zyphora, from which the wallet decodes
+        // and verifies the amount itself.
+        std::string token_id;
+        std::string blinded_token_id;
+        std::string amount_commitment;
+        uint64_t encrypted_amount = 0;
 
         BEGIN_KV_SERIALIZE_MAP()
           KV_SERIALIZE(amount)
@@ -245,6 +256,10 @@ namespace light_rpc
           KV_SERIALIZE(spend_key_images)
           KV_SERIALIZE(timestamp)
           KV_SERIALIZE(height)
+          KV_SERIALIZE(token_id)
+          KV_SERIALIZE(blinded_token_id)
+          KV_SERIALIZE(amount_commitment)
+          KV_SERIALIZE(encrypted_amount)
         END_KV_SERIALIZE_MAP()
       };
 
@@ -381,10 +396,14 @@ namespace light_rpc
     {
       std::vector<std::string> amounts;
       uint32_t count;
+      // HF22: parallel to amounts, the hex token id each ring is for, "" for a
+      // native ring. Left empty when every ring is native.
+      std::vector<std::string> token_ids;
 
       BEGIN_KV_SERIALIZE_MAP()
         KV_SERIALIZE(amounts)
         KV_SERIALIZE(count)
+        KV_SERIALIZE(token_ids)
       END_KV_SERIALIZE_MAP()
     };
 
@@ -393,11 +412,13 @@ namespace light_rpc
       std::string public_key;
       uint64_t global_index;
       std::string rct; // 64+64+64 characters long (<rct commit> + <encrypted mask> + <rct amount>)
+      std::string blinded_token_id; // HF22: hex, sent only when the decoy is a privacy-token output
 
       BEGIN_KV_SERIALIZE_MAP()
         KV_SERIALIZE(public_key)
         KV_SERIALIZE(global_index)
         KV_SERIALIZE(rct)
+        KV_SERIALIZE(blinded_token_id)
       END_KV_SERIALIZE_MAP()
     };
 
