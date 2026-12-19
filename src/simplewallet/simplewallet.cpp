@@ -278,6 +278,50 @@ namespace
     return std::to_string(amount) + (include_token_id ? " [" + token_id_hex + "]" : "");
   }
 
+  // Reports what a tx key or tx proof shows `address` received in `txid`: the BDX amount and
+  // every privacy-token amount. Token amounts are shown in the token's own units when this
+  // wallet knows the token, otherwise in atomic units.
+  void print_checked_payment(
+      tools::wallet2& wallet,
+      const cryptonote::address_parse_info& info,
+      const crypto::hash& txid,
+      uint64_t received,
+      const std::map<crypto::token_id, uint64_t>& token_received,
+      bool in_pool,
+      uint64_t confirmations)
+  {
+    const std::string address = get_account_address_as_str(wallet.nettype(), info.is_subaddress, info.address);
+    bool received_any = received > 0;
+    if (received > 0)
+      tools::success_msg_writer() << address << " " << sw::tr("received") << " " << print_money(received) << " BDX " << sw::tr("in txid") << " " << txid;
+
+    for (const auto& [token_id, amount] : token_received)
+    {
+      if (amount == 0)
+        continue;
+      received_any = true;
+      const std::string token_hex = tools::type_to_hex(token_id);
+      const auto token_info = get_token_display_info(wallet, token_id);
+      std::string formatted = token_info ? print_token_amount(amount, token_info->decimal_point) : std::to_string(amount) + " atomic units";
+      if (token_info && !token_info->ticker.empty())
+        formatted += " " + token_info->ticker;
+      tools::success_msg_writer() << address << " " << sw::tr("received") << " " << formatted << " " << sw::tr("of privacy token") << " " << token_hex << " " << sw::tr("in txid") << " " << txid;
+    }
+
+    if (!received_any)
+    {
+      tools::fail_msg_writer() << address << " " << sw::tr("received nothing in txid") << " " << txid;
+      return;
+    }
+
+    if (in_pool)
+      tools::success_msg_writer() << sw::tr("WARNING: this transaction is not yet included in the blockchain!");
+    else if (confirmations != (uint64_t)-1)
+      tools::success_msg_writer() << fmt::format(sw::tr("This transaction has {} confirmations\n"), confirmations);
+    else
+      tools::success_msg_writer() << sw::tr("WARNING: failed to determine number of confirmations!");
+  }
+
   // ─────────────────────────────────────────────────────────────────────────
 
   const auto arg_wallet_file = wallet_args::arg_wallet_file();
@@ -9880,29 +9924,7 @@ bool simple_wallet::check_tx_key(const std::vector<std::string> &args_)
     std::map<crypto::token_id, uint64_t> token_received;
     m_wallet->check_tx_key(txid, tx_key, additional_tx_keys, info.address, received, in_pool, confirmations, token_received);
 
-    if (received > 0)
-    {
-      success_msg_writer() << get_account_address_as_str(m_wallet->nettype(), info.is_subaddress, info.address) << " " << tr("received") << " " << format_received_amount(*m_wallet, txid, std::nullopt, received, std::nullopt, true) << " " << tr("in txid") << " " << txid;
-      if (in_pool)
-      {
-        success_msg_writer() << tr("WARNING: this transaction is not yet included in the blockchain!");
-      }
-      else
-      {
-        if (confirmations != (uint64_t)-1)
-        {
-          success_msg_writer() << fmt::format(tr("This transaction has {} confirmations\n"), confirmations);
-        }
-        else
-        {
-          success_msg_writer() << tr("WARNING: failed to determine number of confirmations!");
-        }
-      }
-    }
-    else
-    {
-      fail_msg_writer() << get_account_address_as_str(m_wallet->nettype(), info.is_subaddress, info.address) << " " << tr("received nothing in txid") << " " << txid;
-    }
+    print_checked_payment(*m_wallet, info, txid, received, token_received, in_pool, confirmations);
   }
   catch (const std::exception &e)
   {
@@ -9954,29 +9976,7 @@ bool simple_wallet::check_tx_proof(const std::vector<std::string> &args)
     if (m_wallet->check_tx_proof(txid, info.address, info.is_subaddress, args.size() == 4 ? args[3] : "", sig_str, received, in_pool, confirmations, token_received))
     {
       success_msg_writer(true) << tr("Good signature");
-      if (received > 0)
-      {
-        success_msg_writer() << get_account_address_as_str(m_wallet->nettype(), info.is_subaddress, info.address) << " " << tr("received") << " " << format_received_amount(*m_wallet, txid, std::nullopt, received, std::nullopt, true) << " " << tr("in txid") << " " << txid;
-        if (in_pool)
-        {
-          success_msg_writer() << tr("WARNING: this transaction is not yet included in the blockchain!");
-        }
-        else
-        {
-          if (confirmations != (uint64_t)-1)
-          {
-          success_msg_writer() << fmt::format(tr("This transaction has {} confirmations\n"), confirmations); 
-          }
-          else
-          {
-            success_msg_writer() << tr("WARNING: failed to determine number of confirmations!");
-          }
-        }
-      }
-      else
-      {
-        fail_msg_writer() << get_account_address_as_str(m_wallet->nettype(), info.is_subaddress, info.address) << " " << tr("received nothing in txid") << " " << txid;
-      }
+      print_checked_payment(*m_wallet, info, txid, received, token_received, in_pool, confirmations);
     }
     else
     {
