@@ -1577,6 +1577,13 @@ namespace tools
         }
         if (cd.change_dts.amount > 0)
         {
+          // Change is only subtracted from the shown destinations if it really
+          // returns to this wallet; otherwise a payment to a third party would
+          // be described as "nothing sent, only change" (sign_tx refuses such
+          // a transaction too, but the description must not mislead the caller
+          // into approving it).
+          if (!m_wallet->get_subaddress_index(cd.change_dts.addr))
+            throw wallet_rpc_error{error_code::BAD_UNSIGNED_TX_DATA, "Claimed change address does not belong to this wallet"};
           auto it = dests.find(cd.change_dts.addr);
           if (it == dests.end())
             throw wallet_rpc_error{error_code::BAD_UNSIGNED_TX_DATA, "Claimed change does not go to a paid address"};

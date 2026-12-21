@@ -5,6 +5,12 @@
 // Cold-signing view of a token operation: wallet2::get_token_operation_details
 // decodes the operation from the unsigned transaction's extra, and refuses a
 // transaction whose type and operation disagree.
+//
+// Cold-signing change claims: wallet2::sign_tx must refuse, on every signing
+// path (CLI, RPC and API all funnel through it), an unsigned transaction whose
+// change_dts does not really return to this wallet, because the ownership
+// identity comparison alone cannot see a third-party output labelled as
+// change (it is neither claimed as ours nor decodes to us).
 
 #include "gtest/gtest.h"
 
@@ -194,4 +200,104 @@ TEST_F(TokenColdSign, RefusesOperationMissingItsFields)
   auto upd = update_op(own_key);
   upd.fields = static_cast<uint8_t>(cryptonote::token_field_token_id); // no descriptor
   EXPECT_FALSE(w.get_token_operation_details(make_cd(txtype::update_token, {upd}), d, error));
+}
+
+namespace
+{
+  cryptonote::tx_destination_entry dest_to(const cryptonote::account_public_address& addr, uint64_t amount,
+      const crypto::token_id& token = crypto::null_tid)
+  {
+    cryptonote::tx_destination_entry e{};
+    e.addr = addr;
+    e.amount = amount;
+    e.token_id = token;
+    return e;
+  }
+
+  // Runs the given construction data through the shared signing routine (the
+  // one the RPC and API call with no further checks) and returns the error it
+  // refused with, or "" if it signed. The dummy source cannot be constructed
+  // into a transaction, so a run that passes every pre-construction check
+  // still fails -- with an error that names none of the checks under test.
+  std::string sign_error(tools::wallet2& w, const wallet::tx_construction_data& cd)
+  {
+    tools::wallet2::unsigned_tx_set set{};
+    set.txes.push_back(cd);
+    std::vector<tools::wallet2::pending_tx> ptx;
+    tools::wallet2::signed_tx_set signed_txes{};
+    try { w.sign_tx(set, ptx, signed_txes); }
+    catch (const std::exception& e) { return e.what(); }
+    return "";
+  }
+
+  wallet::tx_construction_data standard_cd()
+  {
+    wallet::tx_construction_data cd{};
+    cd.tx_type = txtype::standard;
+    cd.sources.emplace_back();
+    return cd;
+  }
+}
+
+TEST_F(TokenColdSign, RefusesChangeAddressedToAThirdParty)
+{
+  cryptonote::account_base attacker;
+  attacker.generate();
+  for (const auto& tid : {crypto::null_tid, token_id})
+  {
+    // the attack: the only real output pays the attacker, and the very same
+    // output is labelled as this wallet's change, so a describing front-end
+    // shows "nothing sent, only change"
+    auto cd = standard_cd();
+    cd.splitted_dsts.push_back(dest_to(attacker.get_keys().m_account_address, 1000, tid));
+    cd.change_dts = cd.splitted_dsts.back();
+    const std::string err = sign_error(w, cd);
+    EXPECT_NE(err.find("claimed change address does not belong to this wallet"), std::string::npos) << err;
+  }
+}
+
+TEST_F(TokenColdSign, RefusesChangeTheTransactionDoesNotPayBack)
+{
+  const auto own = w.get_account().get_keys().m_account_address;
+
+  // claims more change than the transaction pays to our address
+  auto cd = standard_cd();
+  cd.splitted_dsts.push_back(dest_to(own, 40));
+  cd.change_dts = dest_to(own, 100);
+  std::string err = sign_error(w, cd);
+  EXPECT_NE(err.find("claimed change is larger than what the transaction pays back"), std::string::npos) << err;
+
+  // same address and amount, but a different asset does not back the claim
+  cd = standard_cd();
+  cd.splitted_dsts.push_back(dest_to(own, 100));
+  cd.change_dts = dest_to(own, 100, token_id);
+  err = sign_error(w, cd);
+  EXPECT_NE(err.find("claimed change is larger than what the transaction pays back"), std::string::npos) << err;
+}
+
+TEST_F(TokenColdSign, HonestChangeClaimPassesTheChangeChecks)
+{
+  // change fully backed by a payment to our own address gets past the change
+  // checks; the dummy source then fails tx construction, proving sign_tx got
+  // through them rather than refusing earlier
+  const auto own = w.get_account().get_keys().m_account_address;
+  auto cd = standard_cd();
+  cd.splitted_dsts.push_back(dest_to(own, 100));
+  cd.change_dts = dest_to(own, 100);
+  const std::string err = sign_error(w, cd);
+  EXPECT_EQ(err.find("claimed change"), std::string::npos) << err;
+  EXPECT_FALSE(err.empty());
+}
+
+TEST_F(TokenColdSign, ZeroChangeToDummyAddressIsNotRefused)
+{
+  // wallets deliberately route zero change to a freshly generated dummy
+  // address; only a non-zero change claim must belong to this wallet
+  cryptonote::account_base dummy;
+  dummy.generate();
+  auto cd = standard_cd();
+  cd.splitted_dsts.push_back(dest_to(dummy.get_keys().m_account_address, 0));
+  cd.change_dts = cd.splitted_dsts.back();
+  const std::string err = sign_error(w, cd);
+  EXPECT_EQ(err.find("claimed change"), std::string::npos) << err;
 }

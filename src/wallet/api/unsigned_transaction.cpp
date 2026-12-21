@@ -188,6 +188,16 @@ bool UnsignedTransactionImpl::checkLoadedTx(const std::function<size_t()> get_nu
         i->second.second += entry.amount;
       amount_to_dests += entry.amount;
     }
+    // Whatever the asset, an output only counts as change if it really
+    // returns to this wallet; otherwise a payment to a third party would be
+    // confirmed as "no destinations, only change" (sign_tx refuses such a
+    // transaction too, but the confirmation must not mislead the user into
+    // approving it).
+    if (cd.change_dts.amount > 0 && !m_wallet.m_wallet_ptr->get_subaddress_index(cd.change_dts.addr))
+    {
+      m_status = {Status_Error, tr("Claimed change address does not belong to this wallet")};
+      return false;
+    }
     if (cd.change_dts.amount > 0 && cd.change_dts.token_id == crypto::null_tid)
     {
       auto it = dests.find(cd.change_dts.addr);

@@ -8654,6 +8654,28 @@ bool wallet2::sign_tx(unsigned_tx_set &exported_txs, std::vector<wallet2::pendin
       THROW_WALLET_EXCEPTION_IF(!get_token_operation_details(sd, token_op, token_op_error), error::wallet_internal_error,
           "Refusing to sign: " + token_op_error);
     }
+    // Do not trust the (possibly compromised) preparing wallet's "change"
+    // label, on every signing path (the RPC and API call sign_tx without the
+    // CLI prompt): an output is only change if it actually returns to this
+    // wallet. The ownership comparison below cannot catch this case, because
+    // a third-party output claimed as change is neither claimed as ours nor
+    // decodes to us, so both sides of that comparison simply omit it. A
+    // zero-amount change entry legitimately carries a random dummy address,
+    // so only a non-zero claim is checked.
+    if (sd.change_dts.amount > 0)
+    {
+      THROW_WALLET_EXCEPTION_IF(!get_subaddress_index(sd.change_dts.addr), error::wallet_internal_error,
+          "Refusing to sign: the claimed change address does not belong to this wallet (a compromised "
+          "watch-only wallet may be trying to disguise a payment to a third party as your change)");
+      // The claimed change must be an output this transaction actually
+      // creates: same address, same asset, covered by the amount paid there.
+      uint64_t paid_to_change_addr = 0;
+      for (const auto &d : sd.splitted_dsts)
+        if (d.token_id == sd.change_dts.token_id && d.addr == sd.change_dts.addr)
+          paid_to_change_addr += d.amount;
+      THROW_WALLET_EXCEPTION_IF(paid_to_change_addr < sd.change_dts.amount, error::wallet_internal_error,
+          "Refusing to sign: the claimed change is larger than what the transaction pays back to this wallet");
+    }
     LOG_PRINT_L1(" " << (n+1) << ": " << sd.sources.size() << " inputs, ring size " << sd.sources[0].outputs.size());
     signed_txes.ptx.push_back(pending_tx());
     tools::wallet2::pending_tx &ptx = signed_txes.ptx.back();
