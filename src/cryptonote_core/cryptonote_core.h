@@ -40,6 +40,7 @@
 #include <oxenmq/oxenmq.h>
 
 #include "cryptonote_basic/hardfork.h"
+#include "bad_semantics_cache.h"
 #include "cryptonote_protocol/cryptonote_protocol_handler_common.h"
 #include "epee/storages/portable_storage_template_helper.h"
 #include "common/command_line.h"
@@ -1024,6 +1025,32 @@ namespace cryptonote
       */
      const fs::path& get_config_directory() const { return m_config_folder; }
 
+     /// Outcome of the transaction semantic checks.
+     enum class semantic_check_result
+     {
+       ok,
+       /// Fails a rule that depends only on the transaction itself; the tx
+       /// hash may be remembered in the bad-semantics cache.
+       bad,
+       /// Fails a rule that depends on chain state (the network version or
+       /// the block weight limit). The tx is refused for this delivery, but
+       /// it must not be cached: it may become valid later, e.g. once a hard
+       /// fork activates.
+       bad_contextual,
+     };
+
+     /**
+      * @brief the semantic checks of check_tx_semantic, with the chain state
+      * they depend on passed in
+      *
+      * @param tx the transaction to check
+      * @param kept_by_block if the transaction has been in a block
+      * @param network_version the version of the next block
+      * @param block_weight_limit the current cumulative block weight limit
+      */
+     static semantic_check_result check_tx_semantic_rules(const transaction& tx, bool kept_by_block,
+         hf network_version, uint64_t block_weight_limit);
+
  private:
 
      /**
@@ -1046,15 +1073,16 @@ namespace cryptonote
       *
       * @param tx the transaction to check
       * @param kept_by_block if the transaction has been in a block
+      * @param network_version the version of the next block
       *
-      * @return true if all the checks pass, otherwise false
+      * @return the outcome; see semantic_check_result
       */
-     bool check_tx_semantic(const transaction& tx, bool kept_by_block) const;
+     semantic_check_result check_tx_semantic(const transaction& tx, bool kept_by_block, hf network_version) const;
      bool check_master_node_time();
-     void set_semantics_failed(const crypto::hash &tx_hash);
+     void set_semantics_failed(const crypto::hash &tx_hash, hf network_version);
 
-     void parse_incoming_tx_pre(tx_verification_batch_info &tx_info);
-     void parse_incoming_tx_accumulated_batch(std::vector<tx_verification_batch_info> &tx_info, bool kept_by_block);
+     void parse_incoming_tx_pre(tx_verification_batch_info &tx_info, hf network_version);
+     void parse_incoming_tx_accumulated_batch(std::vector<tx_verification_batch_info> &tx_info, bool kept_by_block, hf network_version);
 
      /**
       * @brief act on a set of command line options given
@@ -1072,7 +1100,7 @@ namespace cryptonote
       *
       * @return false if any key image is repeated, otherwise true
       */
-     bool check_tx_inputs_keyimages_diff(const transaction& tx) const;
+     static bool check_tx_inputs_keyimages_diff(const transaction& tx);
 
      /**
       * @brief verify that each ring uses distinct members
@@ -1081,7 +1109,7 @@ namespace cryptonote
       *
       * @return false if any ring uses duplicate members, true otherwise
       */
-     bool check_tx_inputs_ring_members_diff(const transaction& tx) const;
+     static bool check_tx_inputs_ring_members_diff(const transaction& tx);
 
      /**
       * @brief verify that each input key image in a transaction is in
@@ -1091,7 +1119,7 @@ namespace cryptonote
       *
       * @return false if any key image is not in the valid domain, otherwise true
       */
-     bool check_tx_inputs_keyimages_domain(const transaction& tx) const;
+     static bool check_tx_inputs_keyimages_domain(const transaction& tx);
 
      /**
       * @brief checks free disk space
@@ -1232,8 +1260,10 @@ namespace cryptonote
 
      time_t start_time;
 
-     std::unordered_set<crypto::hash> bad_semantics_txes[2];
-     std::mutex bad_semantics_txes_lock;
+     /// Hashes of txs that failed a semantic rule depending only on the tx
+     /// itself; emptied whenever the network version changes.
+     static constexpr size_t BAD_SEMANTICS_TXES_MAX_SIZE = 100;
+     bad_semantics_cache m_bad_semantics_txes{BAD_SEMANTICS_TXES_MAX_SIZE};
 
      bool m_offline;
      bool m_pad_transactions;

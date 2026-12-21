@@ -79,7 +79,6 @@ DISABLE_VS_WARNINGS(4355)
 
 #define MERROR_VER(x) MCERROR("verify", x)
 
-#define BAD_SEMANTICS_TXES_MAX_SIZE 100
 
 // basically at least how many bytes the block itself serializes to without the miner tx
 #define BLOCK_SIZE_SANITY_LEEWAY 100
@@ -1147,7 +1146,7 @@ namespace cryptonote
     return false;
   }
   //-----------------------------------------------------------------------------------------------
-  void core::parse_incoming_tx_pre(tx_verification_batch_info &tx_info)
+  void core::parse_incoming_tx_pre(tx_verification_batch_info &tx_info, hf network_version)
   {
     if(tx_info.blob->size() > MAX_TX_SIZE)
     {
@@ -1172,30 +1171,19 @@ namespace cryptonote
     }
     //std::cout << "!"<< tx.vin.size() << std::endl;
 
-    std::lock_guard lock{bad_semantics_txes_lock};
-    for (int idx = 0; idx < 2; ++idx)
+    if (m_bad_semantics_txes.contains(tx_info.tx_hash, network_version))
     {
-      if (bad_semantics_txes[idx].find(tx_info.tx_hash) != bad_semantics_txes[idx].end())
-      {
-        LOG_PRINT_L1("Transaction already seen with bad semantics, rejected");
-        tx_info.tvc.m_verifivation_failed = true;
-        return;
-      }
+      LOG_PRINT_L1("Transaction already seen with bad semantics, rejected");
+      tx_info.tvc.m_verifivation_failed = true;
+      return;
     }
     tx_info.result = true;
   }
   //-----------------------------------------------------------------------------------------------
-  void core::set_semantics_failed(const crypto::hash &tx_hash)
+  void core::set_semantics_failed(const crypto::hash &tx_hash, hf network_version)
   {
     LOG_PRINT_L1("WRONG TRANSACTION BLOB, Failed to check tx " << tx_hash << " semantic, rejected");
-    bad_semantics_txes_lock.lock();
-    bad_semantics_txes[0].insert(tx_hash);
-    if (bad_semantics_txes[0].size() >= BAD_SEMANTICS_TXES_MAX_SIZE)
-    {
-      std::swap(bad_semantics_txes[0], bad_semantics_txes[1]);
-      bad_semantics_txes[0].clear();
-    }
-    bad_semantics_txes_lock.unlock();
+    m_bad_semantics_txes.insert(tx_hash, network_version);
   }
   //-----------------------------------------------------------------------------------------------
   static bool is_canonical_bulletproof_layout(const std::vector<rct::Bulletproof> &proofs)
@@ -1218,7 +1206,7 @@ namespace cryptonote
     return true;
   }
   //-----------------------------------------------------------------------------------------------
-  void core::parse_incoming_tx_accumulated_batch(std::vector<tx_verification_batch_info> &tx_info, bool kept_by_block)
+  void core::parse_incoming_tx_accumulated_batch(std::vector<tx_verification_batch_info> &tx_info, bool kept_by_block, hf network_version)
   {
     if (kept_by_block && get_blockchain_storage().is_within_compiled_block_hash_area())
     {
@@ -1232,9 +1220,16 @@ namespace cryptonote
       if (!tx_info[n].result || tx_info[n].already_have)
         continue;
 
-      if (!check_tx_semantic(tx_info[n].tx, kept_by_block))
+      if (const auto semantics = check_tx_semantic(tx_info[n].tx, kept_by_block, network_version);
+          semantics != semantic_check_result::ok)
       {
-        set_semantics_failed(tx_info[n].tx_hash);
+        // A failure that depends on chain state (bad_contextual) refuses the
+        // tx for this delivery only: caching it would keep refusing the tx,
+        // and any block carrying it, after the rule stops applying.
+        if (semantics == semantic_check_result::bad)
+          set_semantics_failed(tx_info[n].tx_hash, network_version);
+        else
+          LOG_PRINT_L1("Transaction " << tx_info[n].tx_hash << " fails a chain-state dependent semantic rule, rejected (not cached)");
         tx_info[n].tvc.m_verifivation_failed = true;
         tx_info[n].result = false;
         continue;
@@ -1247,7 +1242,7 @@ namespace cryptonote
         case rct::RCTType::Null:
           // coinbase should not come here, so we reject for all other types
           MERROR_VER("Unexpected Null rctSig type");
-          set_semantics_failed(tx_info[n].tx_hash);
+          set_semantics_failed(tx_info[n].tx_hash, network_version);
           tx_info[n].tvc.m_verifivation_failed = true;
           tx_info[n].result = false;
           break;
@@ -1255,7 +1250,7 @@ namespace cryptonote
           if (!rct::verRctSemanticsSimple(rv))
           {
             MERROR_VER("rct signature semantics check failed");
-            set_semantics_failed(tx_info[n].tx_hash);
+            set_semantics_failed(tx_info[n].tx_hash, network_version);
             tx_info[n].tvc.m_verifivation_failed = true;
             tx_info[n].result = false;
             break;
@@ -1265,7 +1260,7 @@ namespace cryptonote
           if (!rct::verRct(rv, true))
           {
             MERROR_VER("rct signature semantics check failed");
-            set_semantics_failed(tx_info[n].tx_hash);
+            set_semantics_failed(tx_info[n].tx_hash, network_version);
             tx_info[n].tvc.m_verifivation_failed = true;
             tx_info[n].result = false;
             break;
@@ -1277,7 +1272,7 @@ namespace cryptonote
           if (!is_canonical_bulletproof_layout(rv.p.bulletproofs))
           {
             MERROR_VER("Bulletproof does not have canonical form");
-            set_semantics_failed(tx_info[n].tx_hash);
+            set_semantics_failed(tx_info[n].tx_hash, network_version);
             tx_info[n].tvc.m_verifivation_failed = true;
             tx_info[n].result = false;
             break;
@@ -1288,7 +1283,7 @@ namespace cryptonote
           if (!is_canonical_bulletproof_plus_layout(rv.p.bulletproofs_plus))
           {
             MERROR_VER("Bulletproof_plus does not have canonical form");
-            set_semantics_failed(tx_info[n].tx_hash);
+            set_semantics_failed(tx_info[n].tx_hash, network_version);
             tx_info[n].tvc.m_verifivation_failed = true;
             tx_info[n].result = false;
             break;
@@ -1297,7 +1292,7 @@ namespace cryptonote
           break;
         default:
           MERROR_VER("Unknown rct type: " << (int)rv.type);
-          set_semantics_failed(tx_info[n].tx_hash);
+          set_semantics_failed(tx_info[n].tx_hash, network_version);
           tx_info[n].tvc.m_verifivation_failed = true;
           tx_info[n].result = false;
           break;
@@ -1315,7 +1310,7 @@ namespace cryptonote
           continue;
         if (assumed_bad || !rct::verRctSemanticsSimple(tx_info[n].tx.rct_signatures))
         {
-          set_semantics_failed(tx_info[n].tx_hash);
+          set_semantics_failed(tx_info[n].tx_hash, network_version);
           tx_info[n].tvc.m_verifivation_failed = true;
           tx_info[n].result = false;
         }
@@ -1331,12 +1326,15 @@ namespace cryptonote
 
     tools::threadpool& tpool = tools::threadpool::getInstance();
     tools::threadpool::waiter waiter;
+    // One version for the whole batch, read on this thread: the bad-semantics
+    // cache lookup, the semantic checks and the cache insert must all agree.
+    const hf network_version = m_blockchain_storage.get_network_version();
     for (size_t i = 0; i < tx_blobs.size(); i++) {
       tx_info[i].blob = &tx_blobs[i];
-      tpool.submit(&waiter, [this, &info = tx_info[i]] {
+      tpool.submit(&waiter, [this, &info = tx_info[i], network_version] {
         try
         {
-          parse_incoming_tx_pre(info);
+          parse_incoming_tx_pre(info, network_version);
         }
         catch (const std::exception &e)
         {
@@ -1364,7 +1362,7 @@ namespace cryptonote
     }
 
 
-    parse_incoming_tx_accumulated_batch(tx_info, opts.kept_by_block);
+    parse_incoming_tx_accumulated_batch(tx_info, opts.kept_by_block, network_version);
 
     return tx_info;
   }
@@ -1664,14 +1662,27 @@ namespace cryptonote
     return quorumnet_send_flash(*this, tx_blob);
   }
   //-----------------------------------------------------------------------------------------------
-  bool core::check_tx_semantic(const transaction& tx, bool keeped_by_block) const
+  core::semantic_check_result core::check_tx_semantic(const transaction& tx, bool keeped_by_block, hf network_version) const
   {
+    return check_tx_semantic_rules(tx, keeped_by_block, network_version,
+        m_blockchain_storage.get_current_cumulative_block_weight_limit());
+  }
+  //-----------------------------------------------------------------------------------------------
+  core::semantic_check_result core::check_tx_semantic_rules(const transaction& tx, bool keeped_by_block,
+      hf network_version, uint64_t block_weight_limit)
+  {
+    // Every rule here returns `bad` (cacheable by tx hash) unless it depends
+    // on chain state; those return `bad_contextual`. Keep it that way when
+    // adding rules: a contextual failure cached as `bad` would keep refusing
+    // the tx, and every block carrying it, after the rule stops applying.
+    constexpr auto bad = semantic_check_result::bad;
+    constexpr auto bad_contextual = semantic_check_result::bad_contextual;
     if (tx.is_transfer())
     {
       if (tx.vin.empty())
       {
         MERROR_VER("tx with empty inputs, rejected for tx id= " << get_transaction_hash(tx));
-        return false;
+        return bad;
       }
     }
     else
@@ -1679,32 +1690,34 @@ namespace cryptonote
       if (tx.vin.size() != 0)
       {
         MERROR_VER("tx type: " << tx.type << " must have 0 inputs, received: " << tx.vin.size() << ", rejected for tx id = " << get_transaction_hash(tx));
-        return false;
+        return bad;
       }
     }
 
     if(!check_inputs_types_supported(tx))
     {
       MERROR_VER("unsupported input types for tx id= " << get_transaction_hash(tx));
-      return false;
+      return bad;
     }
 
     if(!check_outs_valid(tx))
     {
       MERROR_VER("tx with invalid outputs, rejected for tx id= " << get_transaction_hash(tx));
-      return false;
+      return bad;
     }
 
-    if (m_blockchain_storage.get_network_version() < feature::PRIVACY_TOKENS && tx_has_privacy_token_content(tx))
+    // Contextual: depends on the next block's version. The authoritative copies
+    // of this rule are in Blockchain::check_tx_inputs/check_tx_outputs.
+    if (network_version < feature::PRIVACY_TOKENS && tx_has_privacy_token_content(tx))
     {
       MERROR_VER("privacy-token content before hard-fork activation, rejected for tx id= " << get_transaction_hash(tx));
-      return false;
+      return bad_contextual;
     }
 
     if (tx_has_misplaced_privacy_token_content(tx))
     {
       MERROR_VER("privacy-token content in tx type " << tx.type << ", rejected for tx id= " << get_transaction_hash(tx));
-      return false;
+      return bad;
     }
 
     if (tx.version >= txversion::v2_ringct)
@@ -1718,19 +1731,19 @@ namespace cryptonote
       if (native_outputs != tx.vout.size() && tx.vout.size() > TX_BULLETPROOF_PLUS_MAX_OUTPUTS)
       {
         MERROR_VER("privacy-token tx with more than " << TX_BULLETPROOF_PLUS_MAX_OUTPUTS << " outputs, rejected for tx id= " << get_transaction_hash(tx));
-        return false;
+        return bad;
       }
       if (tx.rct_signatures.outPk.size() != native_outputs)
       {
         MERROR_VER("tx with mismatched vout/outPk count, rejected for tx id= " << get_transaction_hash(tx));
-        return false;
+        return bad;
       }
     }
 
     if(!check_money_overflow(tx))
     {
       MERROR_VER("tx has money overflow, rejected for tx id= " << get_transaction_hash(tx));
-      return false;
+      return bad;
     }
 
     if (tx.version == txversion::v1)
@@ -1742,35 +1755,36 @@ namespace cryptonote
       if(amount_in <= amount_out)
       {
         MERROR_VER("tx with wrong amounts: ins " << amount_in << ", outs " << amount_out << ", rejected for tx id= " << get_transaction_hash(tx));
-        return false;
+        return bad;
       }
     }
 
-    if(!keeped_by_block && get_transaction_weight(tx) >= m_blockchain_storage.get_current_cumulative_block_weight_limit() - COINBASE_BLOB_RESERVED_SIZE)
+    // Contextual: the block weight limit moves with the chain.
+    if(!keeped_by_block && get_transaction_weight(tx) >= block_weight_limit - COINBASE_BLOB_RESERVED_SIZE)
     {
-      MERROR_VER("tx is too large " << get_transaction_weight(tx) << ", expected not bigger than " << m_blockchain_storage.get_current_cumulative_block_weight_limit() - COINBASE_BLOB_RESERVED_SIZE);
-      return false;
+      MERROR_VER("tx is too large " << get_transaction_weight(tx) << ", expected not bigger than " << block_weight_limit - COINBASE_BLOB_RESERVED_SIZE);
+      return bad_contextual;
     }
 
     if(!check_tx_inputs_keyimages_diff(tx))
     {
       MERROR_VER("tx uses a single key image more than once");
-      return false;
+      return bad;
     }
 
     if (!check_tx_inputs_ring_members_diff(tx))
     {
       MERROR_VER("tx uses duplicate ring members");
-      return false;
+      return bad;
     }
 
     if (!check_tx_inputs_keyimages_domain(tx))
     {
       MERROR_VER("tx uses key image not in the valid domain");
-      return false;
+      return bad;
     }
 
-    return true;
+    return semantic_check_result::ok;
   }
   //-----------------------------------------------------------------------------------------------
   bool core::check_master_node_time()
@@ -1978,7 +1992,7 @@ namespace cryptonote
     return result;
   }
   //-----------------------------------------------------------------------------------------------
-  bool core::check_tx_inputs_keyimages_diff(const transaction& tx) const
+  bool core::check_tx_inputs_keyimages_diff(const transaction& tx)
   {
     std::unordered_set<crypto::key_image> ki;
     for(const auto& in: tx.vin)
@@ -1989,7 +2003,7 @@ namespace cryptonote
     return true;
   }
   //-----------------------------------------------------------------------------------------------
-  bool core::check_tx_inputs_ring_members_diff(const transaction& tx) const
+  bool core::check_tx_inputs_ring_members_diff(const transaction& tx)
   {
     for(const auto& in: tx.vin)
     {
@@ -2009,7 +2023,7 @@ namespace cryptonote
     return true;
   }
   //-----------------------------------------------------------------------------------------------
-  bool core::check_tx_inputs_keyimages_domain(const transaction& tx) const
+  bool core::check_tx_inputs_keyimages_domain(const transaction& tx)
   {
     std::unordered_set<crypto::key_image> ki;
     for(const auto& in: tx.vin)
@@ -2641,10 +2655,7 @@ namespace cryptonote
   //-----------------------------------------------------------------------------------------------
   void core::flush_bad_txs_cache()
   {
-    bad_semantics_txes_lock.lock();
-    for (int idx = 0; idx < 2; ++idx)
-      bad_semantics_txes[idx].clear();
-    bad_semantics_txes_lock.unlock();
+    m_bad_semantics_txes.clear();
   }
   //-----------------------------------------------------------------------------------------------
   void core::flush_invalid_blocks()

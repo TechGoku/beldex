@@ -1346,6 +1346,22 @@ namespace cryptonote
         ++m_sync_bad_spans_downloaded;
         return 1;
       }
+      // Each tx must be the one the block commits to, in order. Otherwise a
+      // peer could slip unrelated txs into a sync response and have them run
+      // through the incoming-tx path (and its caches) as block txs.
+      for (size_t i = 0; i < block_entry.txs.size(); ++i)
+      {
+        cryptonote::transaction tx;
+        crypto::hash tx_hash;
+        if (!parse_and_validate_tx_from_blob(block_entry.txs[i], tx, tx_hash) || tx_hash != b.tx_hashes[i])
+        {
+          LOG_ERROR_CCONTEXT("sent wrong NOTIFY_RESPONSE_GET_BLOCKS: block with id=" << tools::type_to_hex(block_hash)
+            << " carries a tx that is not its tx #" << i << " (" << tools::type_to_hex(b.tx_hashes[i]) << "), dropping connection");
+          drop_connection(context, false, false);
+          ++m_sync_bad_spans_downloaded;
+          return 1;
+        }
+      }
 
       context.m_requested_objects.erase(req_it);
       block_hashes.push_back(block_hash);
