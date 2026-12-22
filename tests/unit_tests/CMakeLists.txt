@@ -60,6 +60,7 @@ add_executable(unit_tests
   mul_div.cpp
   multiexp.cpp
   multisig.cpp
+  multisig_tokens.cpp
   net.cpp
   node_server.cpp
   notify.cpp

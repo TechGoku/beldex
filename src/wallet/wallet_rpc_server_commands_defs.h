@@ -140,6 +140,9 @@ namespace tools::wallet_rpc {
       uint64_t   time_to_unlock;                       // Timestamp of expected unlock
       // HF22: per-token balances (empty for wallets with no privacy token outputs)
       std::vector<token_balance_entry> token_balances;
+      // True if this is a multisig wallet holding privacy tokens: multisig wallets can't spend
+      // or administer tokens yet, so token_balances can't be moved from this wallet.
+      bool multisig_tokens_unspendable;
 
       KV_MAP_SERIALIZABLE
     };

@@ -1954,6 +1954,10 @@ PendingTransaction *WalletImpl::createTransactionMultDest(const std::vector<std:
     do {
         if (checkBackgroundSync("cannot create transactions"))
             break;
+        if (token_id && wallet()->multisig()) {
+            setStatusError(tools::error::multisig_tokens_unsupported::message());
+            break;
+        }
 
         std::vector<uint8_t> extra;
         std::string extra_nonce;
@@ -2259,6 +2263,10 @@ PendingTransaction *WalletImpl::registerPrivacyTokenTransaction(const std::strin
     token_id.clear();
 
     do {
+        if (wallet()->multisig()) {
+            setStatusError(tools::error::multisig_tokens_unsupported::message());
+            break;
+        }
         if (descriptor_json.empty()) {
             setStatusError(tr("descriptor_json is required"));
             break;
@@ -2400,6 +2408,10 @@ PendingTransaction *WalletImpl::mintTokenTransaction(const std::string& token_id
     PendingTransactionImpl * transaction = new PendingTransactionImpl(*this);
 
     do {
+        if (wallet()->multisig()) {
+            setStatusError(tools::error::multisig_tokens_unsupported::message());
+            break;
+        }
         crypto::token_id parsed_token_id = crypto::null_tid;
         if (!tools::hex_to_type(token_id, parsed_token_id) || parsed_token_id == crypto::null_tid) {
             setStatusError(tr("Invalid token id"));
@@ -2521,6 +2533,10 @@ PendingTransaction *WalletImpl::burnTokenTransaction(const std::string& token_id
     PendingTransactionImpl * transaction = new PendingTransactionImpl(*this);
 
     do {
+        if (wallet()->multisig()) {
+            setStatusError(tools::error::multisig_tokens_unsupported::message());
+            break;
+        }
         crypto::token_id parsed_token_id = crypto::null_tid;
         if (!tools::hex_to_type(token_id, parsed_token_id) || parsed_token_id == crypto::null_tid) {
             setStatusError(tr("Invalid token id"));
@@ -2635,6 +2651,10 @@ PendingTransaction *WalletImpl::updateTokenTransaction(const std::string& token_
     PendingTransactionImpl * transaction = new PendingTransactionImpl(*this);
 
     do {
+        if (wallet()->multisig()) {
+            setStatusError(tools::error::multisig_tokens_unsupported::message());
+            break;
+        }
         if (subaddr_account != 0 || !subaddr_indices.empty()) {
             setStatusError(tr("update_token must be issued from the primary account without subaddress switches"));
             break;

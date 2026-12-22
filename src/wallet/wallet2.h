@@ -159,6 +159,8 @@ private:
     virtual void on_unconfirmed_money_received(uint64_t height, const crypto::hash &txid, const cryptonote::transaction& tx, uint64_t amount, const cryptonote::subaddress_index& subaddr_index, const crypto::token_id& token_id) {}
     virtual void on_money_spent(uint64_t height, const crypto::hash &txid, const cryptonote::transaction& in_tx, uint64_t amount, const crypto::token_id& token_id, const cryptonote::transaction& spend_tx, const cryptonote::subaddress_index& subaddr_index) {}
     virtual void on_skip_transaction(uint64_t height, const crypto::hash &txid, const cryptonote::transaction& tx) {}
+    // A multisig wallet received privacy tokens, which it can't spend yet (called once per session)
+    virtual void on_multisig_tokens_received() {}
     virtual std::optional<epee::wipeable_string> on_get_password(const char *reason) { return std::nullopt; }
     // Light wallet callbacks
     virtual void on_lw_new_block(uint64_t height) {}
@@ -999,6 +1001,15 @@ private:
     bool has_multisig_partial_key_images() const;
     bool has_unknown_key_images() const;
     bool get_multisig_seed(epee::wipeable_string& seed, const epee::wipeable_string &passphrase = std::string(), bool raw = true) const;
+    // Recovers the whole spend key of an M-of-N multisig wallet from the multisig seeds of at
+    // least M distinct members (the unencrypted seed bytes, i.e. the hex string the `seed`
+    // command prints in a multisig wallet, decoded). The spend key is the sum of the N-M+1-way shared multisig
+    // keys, and any M members hold all of them between them. The result is checked against the
+    // wallet's spend public key. Returns the spend key and fills the address and secret view
+    // key; throws error::invalid_multisig_seed for a malformed seed and
+    // error::wallet_internal_error if the seeds disagree, are too few or don't reproduce the address. The result is a full spend key: use it offline only.
+    static crypto::secret_key recover_multisig_spend_key(const std::vector<epee::wipeable_string>& multisig_data,
+        cryptonote::account_public_address& address, crypto::secret_key& view_secret_key);
     bool key_on_device() const { return get_device_type() != hw::device::type::SOFTWARE; }
     hw::device::type get_device_type() const { return m_key_device_type; }
     bool reconnect_device();
@@ -1017,6 +1028,26 @@ private:
 
     // HF22: per-token balances — maps token_id → total amount held in unspent ZY outputs
     std::unordered_map<crypto::token_id, uint64_t> token_balances(uint32_t subaddr_index_major, bool strict) const;
+
+    // HF22 + multisig: a token input needs a ZY_sig (CLSAG-GGX) and register, mint and
+    // update need the owner's signature. Both need the whole spend key and have no
+    // multisig signing mode, so a multisig wallet can't build them. A member would sign
+    // with its key share and either fail locally or be rejected by the network.
+    //
+    // True if a tx of this type, with these destinations and these inputs (indices into
+    // m_transfers), needs such a signature.
+    bool needs_token_signature(cryptonote::txtype tx_type, const std::vector<cryptonote::tx_destination_entry>& dsts, const std::vector<size_t>& selected_transfers) const;
+    // True if a prepared (multisig) tx spends, creates or administers a token.
+    static bool pending_tx_has_tokens(const pending_tx& ptx);
+    // Throws error::multisig_tokens_unsupported when this wallet is multisig and the tx
+    // needs a token signature; does nothing for any other wallet or tx.
+    void throw_if_multisig_token_op(cryptonote::txtype tx_type, const std::vector<cryptonote::tx_destination_entry>& dsts, const std::vector<size_t>& selected_transfers = {}) const;
+    // Same, for a request that names a token (token transfer or sweep) before any
+    // destination or input exists.
+    void throw_if_multisig_token_request(const std::optional<crypto::token_id>& requested_token_id) const;
+    // True if this is a multisig wallet that holds unspent token outputs it can't spend.
+    bool multisig_holds_unspendable_tokens() const;
+
     void transfer_selected_rct(std::vector<cryptonote::tx_destination_entry> dsts, const std::vector<size_t>& selected_transfers, size_t fake_outputs_count,
       std::vector<std::vector<tools::wallet2::get_outs_entry>> &outs,
       uint64_t unlock_time, uint64_t fee, const std::vector<uint8_t>& extra, cryptonote::transaction& tx, pending_tx &ptx, const rct::RCTConfig &rct_config, const cryptonote::beldex_construct_tx_params &beldex_tx_params);
@@ -2066,6 +2097,7 @@ private:
     bool is_old_file_format; /*!< Whether the wallet file is of an old file format */
     bool m_watch_only; /*!< no spend key */
     bool m_multisig; /*!< if > 1 spend secret key will not match spend public key */
+    bool m_warned_multisig_tokens = false; // in memory only: warn once per session about unspendable tokens
     uint32_t m_multisig_threshold;
     std::vector<crypto::public_key> m_multisig_signers;
     //in case of general M/N multisig wallet we should perform N - M + 1 key exchange rounds and remember how many rounds are passed.

@@ -92,5 +92,6 @@ constexpr int16_t BNS_VALUE_LENGTH_NOT_EVEN = -1006;
 constexpr int16_t BNS_VALUE_DECRYPT_FAILED = -1007;
 constexpr int16_t BNS_VALUE_ENCRYPT_FAILED = -1008;
 constexpr int16_t BNS_BAD_VALUE          = -1009;
+constexpr int16_t TOKENS_UNSUPPORTED_IN_MULTISIG = -1010;
 
 }

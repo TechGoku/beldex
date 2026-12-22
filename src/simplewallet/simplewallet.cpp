@@ -752,6 +752,16 @@ namespace
     return true;
   }
 
+  // Multisig wallets can't sign token inputs or token operations yet (no multisig ZY_sig or
+  // owner signature). Prints the reason and returns true when the command must stop.
+  bool refuse_multisig_tokens(const tools::wallet2& wallet)
+  {
+    if (!wallet.multisig())
+      return false;
+    fail_msg_writer() << tools::error::multisig_tokens_unsupported::message();
+    return true;
+  }
+
   void handle_transfer_exception(const std::exception_ptr &e, bool trusted_daemon)
   {
     bool warn_of_possible_attack = !trusted_daemon;
@@ -836,6 +846,11 @@ namespace
     catch (const tools::error::tx_too_big& e)
     {
       fail_msg_writer() << sw::tr("failed to find a suitable way to split transactions");
+      warn_of_possible_attack = false;
+    }
+    catch (const tools::error::multisig_tokens_unsupported& e)
+    {
+      fail_msg_writer() << tools::error::multisig_tokens_unsupported::message();
       warn_of_possible_attack = false;
     }
     catch (const tools::error::transfer_error& e)
@@ -4114,12 +4129,10 @@ bool simple_wallet::init(const boost::program_options::variables_map& vm)
         fail_msg_writer() << tr("Error: expected N > 1 and N <= M, but got: ") << multisig_type_string;
         return false;
       }
-      if (multisig_m != multisig_n)
-      {
-        fail_msg_writer() << tr("Error: M/N is currently unsupported. ");
-        return false;
-      }
       message_writer() << fmt::format("Generating master wallet from {} of {} multisig wallet keys", multisig_m, multisig_n);
+      if (multisig_m != multisig_n)
+        message_writer() << tr("M/N wallet: you will be asked for the multisig seeds of ") << multisig_m
+                         << tr(" different members (the hex string each member's seed command prints).");
 
       // parse multisig address
       std::string address_string = input_line("Multisig wallet address");
@@ -4196,11 +4209,46 @@ bool simple_wallet::init(const boost::program_options::variables_map& vm)
         for(unsigned int i=1; i<multisig_n; ++i)
           sc_add(reinterpret_cast<unsigned char*>(&spendkey), reinterpret_cast<unsigned char*>(&spendkey), reinterpret_cast<unsigned char*>(&multisig_secret_spendkeys[i]));
       }
-      // parsing M/N
+      // parsing M/N: the spend key is the sum of the distinct multisig keys, and any M members
+      // hold all of them, but not as their plain signer keys, so their multisig seeds are needed
       else
       {
-        fail_msg_writer() << tr("Error: M/N is currently unsupported");
-        return false;
+        std::vector<epee::wipeable_string> seeds(multisig_m);
+        for (unsigned int i = 0; i < multisig_m; ++i)
+        {
+          const std::string prompt = fmt::format(tr("Multisig seed ({} of {})"), i + 1, multisig_m);
+          epee::wipeable_string seed_hex = input_secure_line(prompt.c_str());
+          if (std::cin.eof())
+            return false;
+          if (seed_hex.empty())
+          {
+            fail_msg_writer() << tr("No data supplied, cancelled");
+            return false;
+          }
+          auto parsed = seed_hex.parse_hexstr();
+          if (!parsed)
+          {
+            fail_msg_writer() << tr("failed to parse multisig seed: expected the hex string the seed command prints in a multisig wallet");
+            return false;
+          }
+          seeds[i] = std::move(*parsed);
+        }
+        try
+        {
+          cryptonote::account_public_address recovered_address;
+          crypto::secret_key recovered_viewkey;
+          spendkey = tools::wallet2::recover_multisig_spend_key(seeds, recovered_address, recovered_viewkey);
+          if (recovered_viewkey != viewkey)
+          {
+            fail_msg_writer() << tr("the multisig seeds belong to a wallet with a different view key");
+            return false;
+          }
+        }
+        catch (const std::exception& e)
+        {
+          fail_msg_writer() << tr("failed to recover the spend key: ") << e.what();
+          return false;
+        }
       }
 
       // check that the spend key matches the given address
@@ -5242,6 +5290,14 @@ void simple_wallet::on_skip_transaction(uint64_t height, const crypto::hash &txi
     return;
 }
 //----------------------------------------------------------------------------------------------------
+void simple_wallet::on_multisig_tokens_received()
+{
+  if (m_locked)
+    return;
+  message_writer(epee::console_color_red, true) << "\n" << tr("WARNING: this multisig wallet received privacy tokens, "
+      "which multisig wallets cannot spend yet. BDX in this wallet is unaffected.");
+}
+//----------------------------------------------------------------------------------------------------
 std::optional<epee::wipeable_string> simple_wallet::on_get_password(const char *reason)
 {
   if (m_locked)
@@ -5503,6 +5559,8 @@ bool simple_wallet::show_balance_unlocked(bool detailed)
                              << ", unlocked balance: " << formatted_unlocked
                              << (token_info ? fmt::format(" [dp={}]", token_info->decimal_point) : " [atomic units]");
       }
+      if (m_wallet->multisig())
+        message_writer(epee::console_color_red, false) << tr("  Note: multisig wallets cannot spend or administer privacy tokens yet.");
     }
   }
 
@@ -6467,6 +6525,8 @@ bool simple_wallet::transfer_main(Transfer transfer_type, const std::vector<std:
         fail_msg_writer() << tr("Failed to parse destination token id in: ") << local_args[i];
         return false;
       }
+      if (parsed_token_id != crypto::null_tid && refuse_multisig_tokens(*m_wallet))
+        return true;
 
       r = cryptonote::get_account_address_from_str(info, m_wallet->nettype(), parsed_address);
       if (!r && m_wallet->is_trusted_daemon())
@@ -8117,6 +8177,8 @@ bool simple_wallet::tokens_by_owner(const std::vector<std::string>& args_)
 //----------------------------------------------------------------------------------------------------
 bool simple_wallet::register_privacy_token(const std::vector<std::string>& args_)
 {
+  if (refuse_multisig_tokens(*m_wallet))
+    return true;
   if (!try_connect_to_daemon())
     return false;
 
@@ -8252,6 +8314,8 @@ bool simple_wallet::register_privacy_token(const std::vector<std::string>& args_
 //----------------------------------------------------------------------------------------------------
 bool simple_wallet::mint_token(const std::vector<std::string>& args_)
 {
+  if (refuse_multisig_tokens(*m_wallet))
+    return true;
   if (!try_connect_to_daemon())
     return false;
 
@@ -8393,6 +8457,8 @@ bool simple_wallet::mint_token(const std::vector<std::string>& args_)
 }
 bool simple_wallet::burn_token(const std::vector<std::string>& args_)
 {
+  if (refuse_multisig_tokens(*m_wallet))
+    return true;
   if (!try_connect_to_daemon())
     return false;
 
@@ -8542,6 +8608,8 @@ bool simple_wallet::burn_token(const std::vector<std::string>& args_)
 //----------------------------------------------------------------------------------------------------
 bool simple_wallet::update_token(const std::vector<std::string>& args_)
 {
+  if (refuse_multisig_tokens(*m_wallet))
+    return true;
   if (!try_connect_to_daemon())
     return false;
 
@@ -8649,6 +8717,8 @@ bool simple_wallet::update_token(const std::vector<std::string>& args_)
     if (owner_changed)
     {
       owner_notice = tr("WARNING: this transfers ownership of the token to a different key. This wallet will no longer control the token and cannot undo the transfer.");
+      owner_notice += "\n";
+      owner_notice += tr("Multisig wallets cannot mint, update or hand back a token yet: do not make a multisig wallet the owner.");
       owner_notice += "\n  Token ID:      " + tools::type_to_hex(token_id);
       owner_notice += "\n  Current owner: " + tools::type_to_hex(current_owner);
       owner_notice += "\n  New owner:     " + tools::type_to_hex(adb.owner);
@@ -8702,6 +8772,8 @@ bool simple_wallet::sweep_unmixable(const std::vector<std::string> &args_)
       return true;
     }
     requested_token_id = parsed_token_id;
+    if (refuse_multisig_tokens(*m_wallet))
+      return true;
   }
 
   SCOPED_WALLET_UNLOCK();
@@ -9127,7 +9199,15 @@ bool simple_wallet::sweep_main(uint32_t account, std::optional<std::string> belo
     return true;
   }
   if (parsed_token_id != crypto::null_tid)
+  {
     requested_token_id = parsed_token_id;
+    if (refuse_multisig_tokens(*m_wallet))
+      return true;
+  }
+
+  // all_assets would add every token output; a multisig wallet can only sweep its BDX
+  if (sweep_all_tokens && m_wallet->multisig_holds_unspendable_tokens() && refuse_multisig_tokens(*m_wallet))
+    return true;
 
   if (sweep_all_tokens && address_mode != token_prefixed_address_mode::plain_address)
   {
@@ -9268,7 +9348,11 @@ bool simple_wallet::sweep_single(const std::vector<std::string> &args_)
     return true;
   }
   if (parsed_token_id != crypto::null_tid)
+  {
     requested_token_id = parsed_token_id;
+    if (refuse_multisig_tokens(*m_wallet))
+      return true;
+  }
 
   cryptonote::address_parse_info info;
   if (!cryptonote::get_account_address_from_str(info, m_wallet->nettype(), parsed_address))

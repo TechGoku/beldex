@@ -797,6 +797,23 @@ namespace tools
       }
     };
     //----------------------------------------------------------------------------------------------------
+    // A token input, token output or token operation needs the full spend key for its
+    // ZY_sig (CLSAG-GGX) and owner signature, which have no multisig signing mode yet.
+    struct multisig_tokens_unsupported : public transfer_error
+    {
+      explicit multisig_tokens_unsupported(std::string&& loc)
+        : transfer_error(std::move(loc), message())
+      {
+      }
+
+      static const char* message()
+      {
+        return "Privacy tokens are not supported in multisig wallets yet: token transfers, sweeps, "
+               "registration, mint, burn and update cannot be signed by a multisig wallet. BDX "
+               "transfers from this wallet still work.";
+      }
+    };
+    //----------------------------------------------------------------------------------------------------
     struct wallet_rpc_error : public wallet_logic_error
     {
       const std::string& request() const { return m_request; }

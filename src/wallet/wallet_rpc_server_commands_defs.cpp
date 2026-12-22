@@ -81,6 +81,7 @@ KV_SERIALIZE_MAP_CODE_BEGIN(GET_BALANCE::response)
   KV_SERIALIZE(blocks_to_unlock)
   KV_SERIALIZE(time_to_unlock)
   KV_SERIALIZE(token_balances)
+  KV_SERIALIZE(multisig_tokens_unspendable)
 KV_SERIALIZE_MAP_CODE_END()
 
 

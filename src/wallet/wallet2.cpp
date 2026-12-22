@@ -1507,7 +1507,8 @@ bool wallet2::get_multisig_seed(epee::wipeable_string& seed, const epee::wipeabl
 
   if (raw)
   {
-    epee::wipeable_string seed;
+    // write into the caller's seed (a local here used to shadow it and return an empty seed)
+    seed.clear();
     seed.reserve(oxenc::to_hex_size(data.size()));
     oxenc::to_hex(data.data(), data.data() + data.size(), std::back_inserter(seed));
   }
@@ -1521,6 +1522,99 @@ bool wallet2::get_multisig_seed(epee::wipeable_string& seed, const epee::wipeabl
   }
 
   return true;
+}
+//----------------------------------------------------------------------------------------------------
+crypto::secret_key wallet2::recover_multisig_spend_key(const std::vector<epee::wipeable_string>& multisig_data,
+    cryptonote::account_public_address& address, crypto::secret_key& view_secret_key)
+{
+  THROW_WALLET_EXCEPTION_IF(multisig_data.empty(), error::wallet_internal_error, "No multisig seeds given");
+
+  // Same layout get_multisig_seed writes: threshold, total, signer secret, spend public key,
+  // view secret, view public key, this member's multisig keys, then the N signer public keys.
+  constexpr size_t header = 2 * sizeof(uint32_t) + 4 * 32;
+  uint32_t threshold = 0, total = 0;
+  crypto::public_key spend_public_key{}, view_public_key{};
+  std::set<crypto::public_key> signers_seen;
+  std::map<crypto::public_key, crypto::secret_key> distinct_keys; // by public key: shared keys appear in several seeds
+
+  for (size_t s = 0; s < multisig_data.size(); ++s)
+  {
+    const auto& data = multisig_data[s];
+    THROW_WALLET_EXCEPTION_IF(data.size() < header || (data.size() - 2 * sizeof(uint32_t)) % 32 != 0, error::invalid_multisig_seed);
+    const char* p = data.data();
+    uint32_t t, n;
+    memcpy(&t, p, sizeof(t)); p += sizeof(t);
+    memcpy(&n, p, sizeof(n)); p += sizeof(n);
+    THROW_WALLET_EXCEPTION_IF(t < 2 || t > n, error::invalid_multisig_seed);
+    const size_t words = (data.size() - 2 * sizeof(uint32_t)) / 32;
+    THROW_WALLET_EXCEPTION_IF(words < 4 + n + 1, error::invalid_multisig_seed);
+    const size_t n_keys = words - 4 - n;
+
+    crypto::secret_key signer_secret, view_secret;
+    crypto::public_key spend_pub, view_pub;
+    signer_secret = *reinterpret_cast<const crypto::secret_key*>(p); p += 32;
+    memcpy(&spend_pub, p, 32); p += 32;
+    view_secret = *reinterpret_cast<const crypto::secret_key*>(p); p += 32;
+    memcpy(&view_pub, p, 32); p += 32;
+    std::vector<crypto::secret_key> keys(n_keys);
+    for (auto& k : keys) { k = *reinterpret_cast<const crypto::secret_key*>(p); p += 32; }
+    std::vector<crypto::public_key> signers(n);
+    for (auto& k : signers) { memcpy(&k, p, 32); p += 32; }
+
+    crypto::public_key calc;
+    THROW_WALLET_EXCEPTION_IF(!crypto::secret_key_to_public_key(view_secret, calc) || calc != view_pub, error::invalid_multisig_seed);
+    crypto::public_key local_signer;
+    THROW_WALLET_EXCEPTION_IF(!crypto::secret_key_to_public_key(signer_secret, local_signer), error::invalid_multisig_seed);
+    THROW_WALLET_EXCEPTION_IF(std::find(signers.begin(), signers.end(), local_signer) == signers.end(), error::invalid_multisig_seed);
+
+    if (s == 0)
+    {
+      threshold = t; total = n;
+      spend_public_key = spend_pub; view_public_key = view_pub;
+      view_secret_key = view_secret;
+    }
+    else
+    {
+      THROW_WALLET_EXCEPTION_IF(t != threshold || n != total || spend_pub != spend_public_key || view_pub != view_public_key,
+          error::wallet_internal_error, "Multisig seed " + std::to_string(s + 1) + " belongs to a different multisig wallet");
+    }
+    THROW_WALLET_EXCEPTION_IF(!signers_seen.insert(local_signer).second, error::wallet_internal_error,
+        "Multisig seed " + std::to_string(s + 1) + " is from a member already given");
+
+    for (const auto& k : keys)
+    {
+      crypto::public_key kp;
+      THROW_WALLET_EXCEPTION_IF(!crypto::secret_key_to_public_key(k, kp), error::invalid_multisig_seed);
+      distinct_keys.emplace(kp, k);
+    }
+    memwipe(&signer_secret, sizeof(signer_secret));
+    memwipe(&view_secret, sizeof(view_secret));
+    memwipe(keys.data(), keys.size() * sizeof(crypto::secret_key));
+  }
+
+  THROW_WALLET_EXCEPTION_IF(signers_seen.size() < threshold, error::wallet_internal_error,
+      "This is a " + std::to_string(threshold) + "-of-" + std::to_string(total) + " multisig wallet: the seeds of at least " +
+      std::to_string(threshold) + " different members are needed, got " + std::to_string(signers_seen.size()));
+
+  rct::key sum = rct::zero();
+  for (auto& [pub, sec] : distinct_keys)
+  {
+    sc_add(sum.bytes, sum.bytes, rct::sk2rct(sec).bytes);
+    memwipe(&sec, sizeof(sec));
+  }
+  crypto::secret_key spend_secret = rct::rct2sk(sum);
+  memwipe(&sum, sizeof(sum));
+
+  crypto::public_key calc_spend;
+  const bool ok = crypto::secret_key_to_public_key(spend_secret, calc_spend) && calc_spend == spend_public_key;
+  if (!ok)
+    memwipe(&spend_secret, sizeof(spend_secret));
+  THROW_WALLET_EXCEPTION_IF(!ok, error::wallet_internal_error,
+      "The multisig keys in these seeds do not add up to the wallet's spend key (a seed is missing keys or is damaged)");
+
+  address.m_spend_public_key = spend_public_key;
+  address.m_view_public_key = view_public_key;
+  return spend_secret;
 }
 //----------------------------------------------------------------------------------------------------
 bool wallet2::reconnect_device()
@@ -2319,6 +2413,17 @@ void wallet2::scan_output(const cryptonote::transaction &tx, bool miner_tx, cons
 
     tx_scan_info.amount      = amount;
     tx_scan_info.unlock_time = unlock_time;
+
+    // A multisig member computed this key image with its own key share, so it is
+    // partial, and the output can't be spent: there is no multisig ZY_sig yet.
+    if (m_multisig && !m_warned_multisig_tokens)
+    {
+      m_warned_multisig_tokens = true;
+      MWARNING("This multisig wallet received privacy tokens, which multisig wallets cannot spend yet. "
+               "BDX in this wallet is unaffected. See docs/token-multisig.md for the recovery procedure.");
+      if (m_callback)
+        m_callback->on_multisig_tokens_received();
+    }
     return;
   }
   // ── Standard BDX output path (txout_to_key) ───────────────────────────────
@@ -9191,6 +9296,12 @@ bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs, std::vector<crypto
 {
   THROW_WALLET_EXCEPTION_IF(exported_txs.m_ptx.empty(), error::wallet_internal_error, "No tx found");
 
+  // A multisig set that spends, creates or administers a token can't be completed: its
+  // ZY_sig and owner signature were made with one member's key share. Refuse it so no
+  // co-signer signs one, even if a modified or older wallet prepared it.
+  for (const auto& ptx : exported_txs.m_ptx)
+    THROW_WALLET_EXCEPTION_IF(pending_tx_has_tokens(ptx), error::multisig_tokens_unsupported);
+
   const crypto::public_key local_signer = get_multisig_signer_public_key();
 
   THROW_WALLET_EXCEPTION_IF(exported_txs.m_signers.find(local_signer) != exported_txs.m_signers.end(),
@@ -11792,10 +11903,74 @@ void wallet2::get_outs(std::vector<std::vector<tools::wallet2::get_outs_entry>> 
   }
 }
 
+bool wallet2::needs_token_signature(cryptonote::txtype tx_type, const std::vector<cryptonote::tx_destination_entry>& dsts, const std::vector<size_t>& selected_transfers) const
+{
+  if (cryptonote::is_token_operation_tx(tx_type))
+    return true;
+  for (const auto& dst : dsts)
+    if (dst.is_zyphora())
+      return true;
+  for (const size_t idx : selected_transfers)
+    if (idx < m_transfers.size() && m_transfers[idx].is_zyphora())
+      return true;
+  return false;
+}
+//----------------------------------------------------------------------------------------------------
+bool wallet2::pending_tx_has_tokens(const pending_tx& ptx)
+{
+  const auto& sd = ptx.construction_data;
+  if (cryptonote::is_token_operation_tx(sd.tx_type))
+    return true;
+  for (const auto& src : sd.sources)
+    if (src.is_zyphora())
+      return true;
+  for (const auto& dst : sd.splitted_dsts)
+    if (dst.is_zyphora())
+      return true;
+  if (sd.change_dts.is_zyphora() || ptx.change_dts.is_zyphora())
+    return true;
+  for (const auto& out : ptx.tx.vout)
+    if (std::holds_alternative<cryptonote::tx_out_zyphora>(out.target))
+      return true;
+  for (const auto& in : ptx.tx.vin)
+    if (std::holds_alternative<cryptonote::txin_zy_input>(in))
+      return true;
+  return false;
+}
+//----------------------------------------------------------------------------------------------------
+void wallet2::throw_if_multisig_token_op(cryptonote::txtype tx_type, const std::vector<cryptonote::tx_destination_entry>& dsts, const std::vector<size_t>& selected_transfers) const
+{
+  if (!m_multisig)
+    return;
+  THROW_WALLET_EXCEPTION_IF(needs_token_signature(tx_type, dsts, selected_transfers), error::multisig_tokens_unsupported);
+}
+//----------------------------------------------------------------------------------------------------
+void wallet2::throw_if_multisig_token_request(const std::optional<crypto::token_id>& requested_token_id) const
+{
+  if (!m_multisig)
+    return;
+  THROW_WALLET_EXCEPTION_IF(requested_token_id && *requested_token_id != crypto::null_tid, error::multisig_tokens_unsupported);
+}
+//----------------------------------------------------------------------------------------------------
+bool wallet2::multisig_holds_unspendable_tokens() const
+{
+  if (!m_multisig)
+    return false;
+  for (const auto& td : m_transfers)
+    if (td.is_zyphora() && !td.m_spent && td.amount() > 0)
+      return true;
+  return false;
+}
+//----------------------------------------------------------------------------------------------------
 void wallet2::transfer_selected_rct(std::vector<cryptonote::tx_destination_entry> dsts, const std::vector<size_t>& selected_transfers, size_t fake_outputs_count,
   std::vector<std::vector<tools::wallet2::get_outs_entry>> &outs,
   uint64_t unlock_time, uint64_t fee, const std::vector<uint8_t>& extra, cryptonote::transaction& tx, pending_tx &ptx, const rct::RCTConfig &rct_config, const beldex_construct_tx_params &tx_params)
 {
+  // Every route that builds a tx (transfer, sweep, sweep_single, token operations)
+  // comes through here, so this is the guard that can't be bypassed: refuse before
+  // anything is signed with a member's key share.
+  throw_if_multisig_token_op(tx_params.tx_type, dsts, selected_transfers);
+
   // throw if attempting a transaction with no destinations
   THROW_WALLET_EXCEPTION_IF(dsts.empty(), error::zero_destination);
 
@@ -13037,6 +13212,7 @@ std::vector<wallet2::pending_tx> wallet2::create_privacy_token_registration_tx(
     uint32_t subaddr_account,
     std::set<uint32_t> subaddr_indices)
 {
+  throw_if_multisig_token_op(txtype::register_privacy_token, {});
   const auto hf_ver = get_hard_fork_version();
   THROW_WALLET_EXCEPTION_IF(!hf_ver, error::wallet_internal_error,
       "Failed to get hard fork version from daemon");
@@ -13167,6 +13343,7 @@ std::vector<wallet2::pending_tx> wallet2::create_token_mint_tx(
     uint32_t subaddr_account,
     std::set<uint32_t> subaddr_indices)
 {
+  throw_if_multisig_token_op(txtype::mint_token, {});
   auto hf_ver = get_hard_fork_version();
   THROW_WALLET_EXCEPTION_IF(!hf_ver, error::wallet_internal_error,
       "Failed to get hard fork version from daemon");
@@ -13191,6 +13368,7 @@ std::vector<wallet2::pending_tx> wallet2::create_token_update_tx(
     uint32_t subaddr_account,
     std::set<uint32_t> subaddr_indices)
 {
+  throw_if_multisig_token_op(txtype::update_token, {});
   auto hf_ver = get_hard_fork_version();
   THROW_WALLET_EXCEPTION_IF(!hf_ver, error::wallet_internal_error,
       "Failed to get hard fork version from daemon");
@@ -13217,6 +13395,7 @@ std::vector<wallet2::pending_tx> wallet2::create_token_burn_tx(
     uint32_t subaddr_account,
     std::set<uint32_t> subaddr_indices)
 {
+  throw_if_multisig_token_op(txtype::burn_token, {});
   auto hf_ver = get_hard_fork_version();
   THROW_WALLET_EXCEPTION_IF(!hf_ver, error::wallet_internal_error,
       "Failed to get hard fork version from daemon");
@@ -13250,6 +13429,8 @@ void wallet2::check_fee_subtractable_destinations(const std::vector<cryptonote::
 //----------------------------------------------------------------------------------------------------
 std::vector<wallet2::pending_tx> wallet2::create_transactions_2(std::vector<cryptonote::tx_destination_entry> dsts, const size_t fake_outs_count, const uint64_t unlock_time, uint32_t priority, const std::vector<uint8_t>& extra_base, uint32_t subaddr_account, std::set<uint32_t> subaddr_indices, beldex_construct_tx_params &tx_params, const unique_index_container& subtract_fee_from_outputs)
 {
+  // refuse a token transfer or token operation from a multisig wallet before any input is selected
+  throw_if_multisig_token_op(tx_params.tx_type, dsts);
   tx_params.nettype = m_nettype;
   //ensure device is let in NONE mode in any case
   LOG_PRINT_L0("create_transactions_2 get_device prio:" << priority);
@@ -14316,6 +14497,12 @@ std::vector<wallet2::pending_tx> wallet2::create_transactions_all(uint64_t below
   std::vector<size_t> unused_dust_indices;
   std::vector<size_t> preselected_token_inputs;
 
+  // a multisig wallet can sweep its BDX (the default) but not its tokens
+  throw_if_multisig_token_request(requested_token_id);
+  throw_if_multisig_token_op(tx_type, {});
+  THROW_WALLET_EXCEPTION_IF(selection_mode == sweep_selection_mode::native_and_all_tokens && multisig_holds_unspendable_tokens(),
+      error::multisig_tokens_unsupported);
+
   THROW_WALLET_EXCEPTION_IF(unlocked_balance(subaddr_account, false,NULL,NULL) == 0, error::wallet_internal_error, "No unlocked balance in the entire wallet");
 
   if (requested_token_id)
@@ -14558,6 +14745,8 @@ std::vector<wallet2::pending_tx> wallet2::create_transactions_single(const crypt
   std::vector<size_t> unused_dust_indices;
   std::vector<size_t> preselected_token_inputs;
   std::optional<uint32_t> forced_subaddr_account;
+  throw_if_multisig_token_request(requested_token_id);
+  throw_if_multisig_token_op(tx_type, {});
   // find output with the given key image
   for (size_t i = 0; i < m_transfers.size(); ++i)
   {
@@ -14833,6 +15022,8 @@ std::vector<wallet2::pending_tx> wallet2::create_transactions_burn(const std::ve
 
 std::vector<wallet2::pending_tx> wallet2::create_transactions_from(const cryptonote::account_public_address &address, bool is_subaddress, const size_t outputs, std::vector<size_t> unused_transfers_indices, std::vector<size_t> unused_dust_indices, const size_t fake_outs_count, const uint64_t unlock_time, uint32_t priority, const std::vector<uint8_t>& extra_base, std::optional<crypto::token_id> requested_token_id, cryptonote::txtype tx_type, std::vector<size_t> preselected_token_inputs)
 {
+  throw_if_multisig_token_request(requested_token_id);
+  throw_if_multisig_token_op(tx_type, {}, preselected_token_inputs);
   //ensure device is let in NONE mode in any case
   hw::device &hwdev = m_account.get_device();
   std::unique_lock hwdev_lock{hwdev};
@@ -15455,6 +15646,7 @@ std::vector<size_t> wallet2::select_available_mixable_outputs()
 //----------------------------------------------------------------------------------------------------
 std::vector<wallet2::pending_tx> wallet2::create_unmixable_sweep_transactions(std::optional<crypto::token_id> requested_token_id)
 {
+  throw_if_multisig_token_request(requested_token_id);
   const auto base_fee  = get_base_fees();
 
   // may throw

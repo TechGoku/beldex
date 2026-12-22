@@ -342,6 +342,8 @@ namespace tools
         json_error = {error_code::WRONG_SIGNATURE, e.what()};
       } catch (const error::tx_flash_rejected& e) {
         json_error = {error_code::FLASH_FAILED, e.what()};
+      } catch (const error::multisig_tokens_unsupported& e) {
+        json_error = {error_code::TOKENS_UNSUPPORTED_IN_MULTISIG, error::multisig_tokens_unsupported::message()};
       } catch (const std::exception& e) {
         json_error = {error_code::UNKNOWN_ERROR, e.what()};
       } catch (...) {
@@ -658,6 +660,7 @@ namespace tools
       res.balance = req.all_accounts ? m_wallet->balance_all(req.strict) : m_wallet->balance(req.account_index, req.strict);
       res.unlocked_balance = req.all_accounts ? m_wallet->unlocked_balance_all(req.strict, &res.blocks_to_unlock, &res.time_to_unlock) : m_wallet->unlocked_balance(req.account_index, req.strict, &res.blocks_to_unlock, &res.time_to_unlock);
       res.multisig_import_needed = m_wallet->multisig() && m_wallet->has_multisig_partial_key_images();
+      res.multisig_tokens_unspendable = m_wallet->multisig_holds_unspendable_tokens();
       std::map<uint32_t, std::map<uint32_t, uint64_t>> balance_per_subaddress_per_account;
       std::map<uint32_t, std::map<uint32_t, std::pair<uint64_t, std::pair<uint64_t, uint64_t>>>> unlocked_balance_per_subaddress_per_account;
       if (req.all_accounts)
@@ -4080,6 +4083,7 @@ namespace {
   REGISTER_PRIVACY_TOKEN::response wallet_rpc_server::invoke(REGISTER_PRIVACY_TOKEN::request&& req)
   {
     require_open();
+    m_wallet->throw_if_multisig_token_op(cryptonote::txtype::register_privacy_token, {});
     REGISTER_PRIVACY_TOKEN::response res{};
 
     // 1. Validate request: accept either an inline JSON string or a JSON file path.
@@ -4238,6 +4242,7 @@ namespace {
   MINT_TOKEN::response wallet_rpc_server::invoke(MINT_TOKEN::request&& req)
   {
     require_open();
+    m_wallet->throw_if_multisig_token_op(cryptonote::txtype::mint_token, {});
     MINT_TOKEN::response res{};
     crypto::token_id token_id;
     if (!tools::hex_to_type(req.token_id, token_id) || token_id == crypto::null_tid)
@@ -4323,6 +4328,7 @@ namespace {
   BURN_TOKEN::response wallet_rpc_server::invoke(BURN_TOKEN::request&& req)
   {
     require_open();
+    m_wallet->throw_if_multisig_token_op(cryptonote::txtype::burn_token, {});
     BURN_TOKEN::response res{};
 
     crypto::token_id token_id;
@@ -4372,6 +4378,7 @@ namespace {
   UPDATE_TOKEN::response wallet_rpc_server::invoke(UPDATE_TOKEN::request&& req)
   {
     require_open();
+    m_wallet->throw_if_multisig_token_op(cryptonote::txtype::update_token, {});
     UPDATE_TOKEN::response res{};
 
     if (req.account_index != 0 || !req.subaddr_indices.empty())
