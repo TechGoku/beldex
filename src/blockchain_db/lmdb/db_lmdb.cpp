@@ -6215,6 +6215,38 @@ void BlockchainLMDB::migrate_7_8()
   const auto migration_started = std::chrono::steady_clock::now();
   MGINFO_YELLOW("Migrating blockchain from DB version 7 to 8 - adding token history table, blinded_token_id output records, and the native/token output-by-height indexes; this may take a while:");
 
+  // The rebuild below runs in a single write txn, and pages of the original
+  // m_output_amounts stay reserved until it commits. Peak usage is therefore
+  // the old table plus two copies at the larger v8 record size plus the new
+  // height index. open() only grows the map past 90% usage, so without this a
+  // node near that mark fails with MDB_MAP_FULL on every startup.
+  {
+    MDB_stat ms;
+    {
+      // mdb_txn_safe(false) does not abort in its destructor; abort explicitly
+      // so no reader is left open when do_resize() changes the map.
+      mdb_txn_safe txn(false);
+      if (auto result = mdb_txn_begin(m_env, NULL, MDB_RDONLY, txn))
+        throw0(DB_ERROR(lmdb_error("Failed to create a transaction for the db: ", result).c_str()));
+      const int result = mdb_stat(txn, m_output_amounts, &ms);
+      txn.abort();
+      if (result)
+        throw0(DB_ERROR(lmdb_error("Failed to query m_output_amounts info: ", result).c_str()));
+    }
+    const uint64_t table_bytes = uint64_t{ms.ms_psize} * (ms.ms_branch_pages + ms.ms_leaf_pages + ms.ms_overflow_pages);
+    const uint64_t index_bytes = uint64_t{ms.ms_entries} * 2 * sizeof(uint64_t) * 2;
+    const uint64_t needed = table_bytes * 4 + index_bytes;
+
+    if (need_resize(needed))
+    {
+      MGINFO("migrate_7_8: growing LMDB map by " << (needed >> 20) << " MiB for the migration");
+      do_resize(needed);
+    }
+    if (need_resize(needed))
+      throw0(DB_ERROR(("migrate_7_8: needs about " + std::to_string(needed >> 20) +
+          " MiB of free map space and the LMDB map could not be grown; free up disk space in the data directory and restart").c_str()));
+  }
+
   {
     mdb_txn_safe txn(false);
     if (auto result = mdb_txn_begin(m_env, NULL, 0, txn))
