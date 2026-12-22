@@ -35,6 +35,7 @@ add_executable(core_tests
   chaingen.cpp
   chaingen001.cpp
   chaingen_main.cpp
+  coinbase_zero_payouts.cpp
   double_spend.cpp
   integer_overflow.cpp
   beldex_tests.cpp

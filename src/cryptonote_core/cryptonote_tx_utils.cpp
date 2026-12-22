@@ -271,6 +271,32 @@ namespace cryptonote
     return reward;
   }
 
+  std::vector<master_node_coinbase_payout> master_node_coinbase_payouts(hf hard_fork_version,
+                                                                        master_nodes::payout const *producer,
+                                                                        uint64_t producer_reward,
+                                                                        master_nodes::payout const &leader,
+                                                                        uint64_t leader_reward,
+                                                                        bool leader_distribute_remainder)
+  {
+    std::vector<master_node_coinbase_payout> result;
+    auto add_split = [&result](master_nodes::payout const &payout, uint64_t total, bool distribute_remainder) {
+      std::vector<uint64_t> split = distribute_reward_by_portions(payout.payouts, total, distribute_remainder);
+      for (size_t i = 0; i < payout.payouts.size(); i++)
+        result.push_back({payout.payouts[i].address, split[i]});
+    };
+
+    if (producer)
+      add_split(*producer, producer_reward, true /*distribute_remainder*/);
+    add_split(leader, leader_reward, leader_distribute_remainder);
+
+    auto is_zero = [](master_node_coinbase_payout const &p) { return p.amount == 0; };
+    if (hard_fork_version >= feature::NO_ZERO_MN_COINBASE_PAYOUTS)
+      result.erase(std::remove_if(result.begin(), result.end(), is_zero), result.end());
+    else
+      std::stable_partition(result.begin(), result.end(), [](master_node_coinbase_payout const &p) { return p.amount != 0; });
+    return result;
+  }
+
   enum struct reward_type
   {
     miner,
@@ -391,7 +417,8 @@ namespace cryptonote
       CHECK_AND_ASSERT_MES(miner_tx_context.POS_block_producer.key, false, "Null Key given for POS Block Producer");
       CHECK_AND_ASSERT_MES(hard_fork_version >= hf::hf17_POS , false, "POS Block Producer is not valid until HF16, current HF" << static_cast<int>(hard_fork_version));
 
-      uint64_t leader_reward = reward_parts.master_node_total;
+      uint64_t leader_reward                  = reward_parts.master_node_total;
+      master_nodes::payout const *producer    = nullptr;
       if (miner_tx_context.block_leader.key == miner_tx_context.POS_block_producer.key)
       {
         leader_reward += reward_parts.miner_fee;
@@ -399,16 +426,14 @@ namespace cryptonote
       else if (reward_parts.miner_fee)
       {
         // Alternative Block Producer (receives just miner fee, if there is one)
-        master_nodes::payout const &producer = miner_tx_context.POS_block_producer;
-        std::vector<uint64_t> split_rewards   = distribute_reward_by_portions(producer.payouts, reward_parts.miner_fee, true /*distribute_remainder*/);
-
-        for (size_t i = 0; i < producer.payouts.size(); i++)
-          rewards[rewards_length++] = {reward_type::mnode, producer.payouts[i].address, split_rewards[i]};
+        producer = &miner_tx_context.POS_block_producer;
       }
 
-      std::vector<uint64_t> split_rewards = distribute_reward_by_portions(leader.payouts, leader_reward, true /*distribute_remainder*/);
-      for (size_t i = 0; i < leader.payouts.size(); i++)
-        rewards[rewards_length++] = {reward_type::mnode, leader.payouts[i].address, split_rewards[i]};
+      for (auto const &[address, amount] : master_node_coinbase_payouts(hard_fork_version, producer, reward_parts.miner_fee, leader, leader_reward, true /*distribute_remainder*/))
+      {
+        CHECK_AND_ASSERT_MES(rewards_length < rewards.size(), false, "More rewards specified than supported, capacity: " << rewards.size());
+        rewards[rewards_length++] = {reward_type::mnode, address, amount};
+      }
     }
     else
     {
@@ -420,12 +445,12 @@ namespace cryptonote
 
       if (hard_fork_version >= hf::hf9_master_nodes)
       {
-        std::vector<uint64_t> split_rewards =
-            distribute_reward_by_portions(leader.payouts,
-                                          reward_parts.master_node_total,
-                                          hard_fork_version >= hf::hf17_POS /*distribute_remainder*/);
-        for (size_t i = 0; i < leader.payouts.size(); i++)
-          rewards[rewards_length++] = {reward_type::mnode, leader.payouts[i].address, split_rewards[i]};
+        for (auto const &[address, amount] : master_node_coinbase_payouts(hard_fork_version, nullptr, 0, leader, reward_parts.master_node_total,
+                                                                          hard_fork_version >= hf::hf17_POS /*distribute_remainder*/))
+        {
+          CHECK_AND_ASSERT_MES(rewards_length < rewards.size(), false, "More rewards specified than supported, capacity: " << rewards.size());
+          rewards[rewards_length++] = {reward_type::mnode, address, amount};
+        }
       }
     }
 
@@ -441,6 +466,7 @@ namespace cryptonote
         const network_type nettype = miner_tx_context.nettype;
         cryptonote::address_parse_info governance_wallet_address;
         cryptonote::get_account_address_from_str(governance_wallet_address, nettype, cryptonote::get_config(nettype).governance_wallet_address(hard_fork_version));
+        CHECK_AND_ASSERT_MES(rewards_length < rewards.size(), false, "More rewards specified than supported, capacity: " << rewards.size());
         rewards[rewards_length++] = {reward_type::governance, governance_wallet_address.address, reward_parts.governance_paid};
       }
     }
@@ -451,8 +477,9 @@ namespace cryptonote
     uint64_t summary_amounts = 0;
     for (size_t reward_index = 0; reward_index < rewards_length; reward_index++)
     {
+      // amount can be 0 for a master node payout before feature::NO_ZERO_MN_COINBASE_PAYOUTS; such
+      // outputs are always after the non-zero ones (see master_node_coinbase_payouts).
       auto const &[type, address, amount] = rewards[reward_index];
-      assert(amount > 0);
 
       crypto::public_key out_eph_public_key{};
 

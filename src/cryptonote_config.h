@@ -282,6 +282,8 @@ namespace feature {
   constexpr auto PROOF_BTENC                  = hf::hf18_bns;
   constexpr auto BULLETPROOF_PLUS             = hf::hf20_bulletproof_plus;
   constexpr auto PRIVACY_TOKENS               = hf::hf22_privacy_tokens;
+  // Coinbase master node payouts that round down to 0 are not written (and not expected).
+  constexpr auto NO_ZERO_MN_COINBASE_PAYOUTS  = hf::hf22_privacy_tokens;
 }
 
 enum network_type : uint8_t

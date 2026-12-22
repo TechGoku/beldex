@@ -51,6 +51,25 @@ namespace cryptonote
   uint64_t get_portion_of_reward                     (uint64_t portions, uint64_t total_master_node_reward);
   uint64_t master_node_reward_formula               (uint64_t base_reward, hf hard_fork_version);
 
+  struct master_node_coinbase_payout
+  {
+    account_public_address address;
+    uint64_t               amount;
+  };
+
+  // The master node outputs of a coinbase, in the order they are written: the alternative-round
+  // producer's fee split (when `producer` is given), then the block leader's split. Non-zero
+  // payouts come first and keep that order, because the checker walks only the non-zero ones.
+  // Before feature::NO_ZERO_MN_COINBASE_PAYOUTS the zero payouts follow them (the checker still
+  // counts them); from it they are left out. construct_miner_tx and the coinbase checker both use
+  // this, so they always agree on which output pays whom.
+  std::vector<master_node_coinbase_payout> master_node_coinbase_payouts(hf hard_fork_version,
+                                                                        master_nodes::payout const *producer,
+                                                                        uint64_t producer_reward,
+                                                                        master_nodes::payout const &leader,
+                                                                        uint64_t leader_reward,
+                                                                        bool leader_distribute_remainder);
+
   struct beldex_miner_tx_context
   {
     static beldex_miner_tx_context miner_block(network_type nettype,

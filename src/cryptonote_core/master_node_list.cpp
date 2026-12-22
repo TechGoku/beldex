@@ -2509,7 +2509,29 @@ namespace master_nodes
         expected_vouts_size += 1; /*miner*/
     }
 
-    expected_vouts_size += block_leader.payouts.size();
+    // From feature::NO_ZERO_MN_COINBASE_PAYOUTS the master node outputs are exactly the non-zero
+    // payouts from master_node_coinbase_payouts, the same list construct_miner_tx writes.
+    bool const no_zero_payouts = hf_version >= cryptonote::feature::NO_ZERO_MN_COINBASE_PAYOUTS;
+    std::vector<cryptonote::master_node_coinbase_payout> mn_payouts;
+    if (no_zero_payouts)
+    {
+      payout producer_payout;
+      payout const *producer = nullptr;
+      uint64_t leader_reward = reward_parts.master_node_total;
+      if (mode == verify_mode::POS_block_leader_is_producer)
+        leader_reward += reward_parts.miner_fee;
+      else if (mode == verify_mode::POS_different_block_producer && reward_parts.miner_fee > 0)
+      {
+        producer_payout = master_node_info_to_payout(block_producer_key, *block_producer);
+        producer        = &producer_payout;
+      }
+      mn_payouts = cryptonote::master_node_coinbase_payouts(hf_version, producer, reward_parts.miner_fee, block_leader, leader_reward, true /*distribute_remainder*/);
+
+      expected_vouts_size = (mode == verify_mode::miner && (reward_parts.base_miner + reward_parts.miner_fee) > 0) ? 1 : 0;
+      expected_vouts_size += mn_payouts.size();
+    }
+    else
+      expected_vouts_size += block_leader.payouts.size();
     expected_vouts_size += static_cast<size_t>(
         cryptonote::height_has_governance_output(m_blockchain.nettype(), hf_version, height) ||
         (hf_version >= cryptonote::feature::PRIVACY_TOKENS && reward_parts.governance_paid > 0));
@@ -2531,6 +2553,16 @@ namespace master_nodes
     }
 
     // NOTE: Verify Coinbase Amounts
+    if (no_zero_payouts)
+    {
+      // Every master node output is checked against its own position; the miner output (if any)
+      // comes first and governance last, as in construct_miner_tx.
+      size_t vout_index = (mode == verify_mode::miner && (reward_parts.base_miner + reward_parts.miner_fee) > 0) ? 1 : 0;
+      for (auto const &[address, amount] : mn_payouts)
+        verify_coinbase_tx_output(miner_tx, height, vout_index++, address, amount);
+      return;
+    }
+
     switch(mode)
     {
       case verify_mode::miner:

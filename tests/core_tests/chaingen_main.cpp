@@ -144,6 +144,9 @@ int main(int argc, char* argv[])
     GENERATE_AND_PLAY(beldex_POS_out_of_order_voters);
     GENERATE_AND_PLAY(beldex_POS_reject_miner_block);
     GENERATE_AND_PLAY(beldex_POS_generate_blocks);
+    GENERATE_AND_PLAY(beldex_core_zero_share_leader_hf20);
+    GENERATE_AND_PLAY(beldex_core_zero_share_leader_hf21);
+    GENERATE_AND_PLAY(beldex_core_zero_share_leader_hf22);
     GENERATE_AND_PLAY(beldex_POS_fallback_to_pow_and_back);
     GENERATE_AND_PLAY(beldex_POS_chain_split);
     GENERATE_AND_PLAY(beldex_POS_chain_split_with_no_checkpoints);

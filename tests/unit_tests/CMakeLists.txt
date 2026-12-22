@@ -61,6 +61,7 @@ add_executable(unit_tests
   multiexp.cpp
   multisig.cpp
   multisig_tokens.cpp
+  coinbase_zero_payouts.cpp
   net.cpp
   node_server.cpp
   notify.cpp
