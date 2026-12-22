@@ -2135,6 +2135,15 @@ private:
     bool m_is_initialized;
     NodeRPCProxy m_node_rpc_proxy;
     std::unordered_set<crypto::hash> m_scanned_pool_txs[2];
+    // Flash transactions we have credited but did not find in the pool, each
+    // with the height our chain had reached when we first missed it. A flash
+    // leaves the pool both when it is mined and when it is evicted, and the
+    // pool is read before this refresh's blocks are pulled, so one absence
+    // proves nothing. Only once we have scanned past that height -- which is
+    // what would have cleared the unmined flag had it been mined -- does a
+    // continued absence mean it is really gone. Deliberately not serialized:
+    // a restart just starts the wait again.
+    std::unordered_map<crypto::hash, uint64_t> m_flashes_absent_from_pool;
     size_t m_subaddress_lookahead_major, m_subaddress_lookahead_minor;
     std::string m_device_name;
     std::string m_device_address;

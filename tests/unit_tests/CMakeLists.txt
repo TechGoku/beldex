@@ -98,6 +98,7 @@ add_executable(unit_tests
   token_list_paged.cpp
   token_wallet_priority.cpp
   tx_extra_rules.cpp
+  wallet_flash_prune.cpp
   wallet_scan_error.cpp
   wallet_transfer_view.cpp
   unbound.cpp

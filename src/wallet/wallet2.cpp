@@ -3879,6 +3879,118 @@ void wallet2::remove_obsolete_pool_txs(const std::vector<crypto::hash> &tx_hashe
         m_callback->on_pool_tx_removed(txid);
     }
   }
+
+  // An approved flash is credited to m_transfers/m_payments the moment it is
+  // seen in the pool (m_unmined_flash), and is otherwise reconciled only by
+  // seeing it mined. If the pool drops a flash unmined (stuck-tx expiry,
+  // txpool flush, a conflicting spend mined despite the flash lock), those
+  // credits must be dropped too, or the wallet reports a balance that can
+  // never unlock, forever.
+  //
+  // Removing an entry shifts the ones after it, so the weak indices the
+  // wallet holds into m_transfers are re-pointed below, exactly as the
+  // flash-got-mined re-sort in process_new_transaction does: entries in the
+  // flash region of the container already move around as flashes settle.
+  //
+  // Erasing (rather than flagging the entry dead) is also what keeps the
+  // re-entry paths healthy: the record is simply gone, so the m_unmined_flash
+  // sanity checks in process_new_transaction cannot trip, and should the
+  // transaction show up in a block later it is scanned in as a normal output.
+  //
+  // Leaving the pool is NOT by itself proof of eviction: refresh() reads the
+  // pool before it pulls this round's blocks, so a flash mined since the last
+  // refresh is missing here too, and is still flagged unmined. Pruning it
+  // would drop a good deposit and re-credit it from the block moments later,
+  // firing on_money_received and the tx notify a second time for it.
+  //
+  // What distinguishes the two is whether we have since scanned the blocks
+  // that would have cleared the flag. So the first time a credited flash goes
+  // missing we only note the height we had then, and we drop it once we have
+  // scanned past that height with the flag still set. A refresh that dies
+  // before processing its blocks therefore cannot cause a wrong prune: the
+  // height simply has not moved. Waiting on real chain progress also keeps
+  // this conservative when the daemon is idle -- we hold a stale credit
+  // rather than risk dropping a good one.
+  const std::unordered_set<crypto::hash> pool_txids(tx_hashes.begin(), tx_hashes.end());
+  const uint64_t height_now = m_blockchain.size();
+
+  std::unordered_set<crypto::hash> absent_now;
+  for (const auto &td : m_transfers)
+    if (td.m_unmined_flash && !td.m_spent && pool_txids.count(td.m_txid) == 0)
+      absent_now.insert(td.m_txid);
+  for (const auto &p : m_payments)
+    if (p.second.m_unmined_flash && pool_txids.count(p.second.m_tx_hash) == 0)
+      absent_now.insert(p.second.m_tx_hash);
+
+  std::unordered_set<crypto::hash> evicted_flash_txids;
+  std::unordered_map<crypto::hash, uint64_t> still_waiting;
+  for (const auto &txid : absent_now)
+  {
+    auto seen = m_flashes_absent_from_pool.find(txid);
+    if (seen == m_flashes_absent_from_pool.end())
+      still_waiting.emplace(txid, height_now);      // first time missing; wait for a block
+    else if (height_now > seen->second)
+      evicted_flash_txids.insert(txid);             // scanned past it, still unmined: gone
+    else
+      still_waiting.emplace(txid, seen->second);    // no new blocks yet, keep waiting
+  }
+  // entries that came back, or got mined, simply drop out of the wait list
+  m_flashes_absent_from_pool = std::move(still_waiting);
+
+  if (evicted_flash_txids.empty())
+    return;
+
+  bool pruned_transfers = false;
+  for (auto it = m_transfers.begin(); it != m_transfers.end(); )
+  {
+    const transfer_details &td = *it;
+    if (td.m_unmined_flash && !td.m_spent && evicted_flash_txids.count(td.m_txid) != 0)
+    {
+      MWARNING("Removing output " << tools::type_to_hex(td.get_public_key()) << " of flash tx " << td.m_txid
+          << ", evicted from the pool before being mined");
+      if (td.m_key_image_known && !td.m_key_image_partial)
+        m_key_images.erase(td.m_key_image);
+      m_pub_keys.erase(td.get_public_key());
+      it = m_transfers.erase(it);
+      pruned_transfers = true;
+    }
+    else
+      ++it;
+  }
+  if (pruned_transfers)
+  {
+    // the erased entries shifted the vector: point the surviving index maps at
+    // the new positions
+    for (size_t i = 0; i < m_transfers.size(); ++i)
+    {
+      const transfer_details &td = m_transfers[i];
+      if (td.m_key_image_known && !td.m_key_image_partial)
+      {
+        auto ki_it = m_key_images.find(td.m_key_image);
+        if (ki_it != m_key_images.end())
+          ki_it->second = i;
+      }
+      auto pk_it = m_pub_keys.find(td.get_public_key());
+      if (pk_it != m_pub_keys.end())
+        pk_it->second = i;
+    }
+  }
+
+  for (auto it = m_payments.begin(); it != m_payments.end(); )
+  {
+    const payment_details &pd = it->second;
+    if (pd.m_unmined_flash && evicted_flash_txids.count(pd.m_tx_hash) != 0)
+    {
+      MWARNING("Removing payment of flash tx " << pd.m_tx_hash << ", evicted from the pool before being mined");
+      it = m_payments.erase(it);
+    }
+    else
+      ++it;
+  }
+
+  if (0 != m_callback)
+    for (const auto &txid : evicted_flash_txids)
+      m_callback->on_pool_tx_removed(txid);
 }
 //----------------------------------------------------------------------------------------------------
 bool wallet2::long_poll_pool_state()
@@ -4783,6 +4895,7 @@ bool wallet2::clear()
   m_unconfirmed_payments.clear();
   m_scanned_pool_txs[0].clear();
   m_scanned_pool_txs[1].clear();
+  m_flashes_absent_from_pool.clear();
   m_address_book.clear();
   m_subaddresses.clear();
   m_subaddress_labels.clear();
@@ -4805,6 +4918,7 @@ void wallet2::clear_soft(bool keep_key_images)
   m_unconfirmed_payments.clear();
   m_scanned_pool_txs[0].clear();
   m_scanned_pool_txs[1].clear();
+  m_flashes_absent_from_pool.clear();
 
   cryptonote::block b;
   generate_genesis(b);
