@@ -15986,6 +15986,9 @@ std::string wallet2::get_spend_proof(const crypto::hash &txid, std::string_view 
   cryptonote::transaction tx;
   crypto::hash tx_hash;
   THROW_WALLET_EXCEPTION_IF(!get_pruned_tx(res["txs"][0], tx, tx_hash), error::wallet_internal_error, "Failed to get tx from daemon");
+  THROW_WALLET_EXCEPTION_IF(tx_hash != txid, error::wallet_internal_error, "Failed to get the right transaction from daemon");
+  THROW_WALLET_EXCEPTION_IF(std::none_of(tx.vin.begin(), tx.vin.end(), [](const auto& in) { return get_spend_proof_input(in).has_value(); }),
+      error::wallet_internal_error, "This transaction has no inputs to prove");
 
   std::vector<std::vector<crypto::signature>> signatures;
 
@@ -16092,6 +16095,7 @@ bool wallet2::check_spend_proof(const crypto::hash &txid, std::string_view messa
   cryptonote::transaction tx;
   crypto::hash tx_hash;
   THROW_WALLET_EXCEPTION_IF(!get_pruned_tx(res["txs"][0], tx, tx_hash), error::wallet_internal_error, "failed to get tx from daemon");
+  THROW_WALLET_EXCEPTION_IF(tx_hash != txid, error::wallet_internal_error, "Failed to get the right transaction from daemon");
 
   // check signature size
   size_t num_sigs = 0;
@@ -16101,6 +16105,10 @@ bool wallet2::check_spend_proof(const crypto::hash &txid, std::string_view messa
     if (in_key)
       num_sigs += in_key->key_offsets.size();
   }
+  // A tx with no spendable inputs has nothing to prove; an empty proof would
+  // otherwise pass every check below without a single signature.
+  if (num_sigs == 0)
+    return false;
   std::vector<std::vector<crypto::signature>> signatures = { std::vector<crypto::signature>(1) };
   const size_t sig_len = tools::base58::encode(tools::view_guts(signatures[0][0])).size();
   if( sig_str.size() != num_sigs * sig_len ) {
