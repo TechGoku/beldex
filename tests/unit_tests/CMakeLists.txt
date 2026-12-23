@@ -65,6 +65,7 @@ add_executable(unit_tests
   multisig_tx_binding.cpp
   levin_message_limits.cpp
   master_node_timestamp_reply.cpp
+  wallet_api_bns.cpp
   coinbase_zero_payouts.cpp
   net.cpp
   node_server.cpp
@@ -127,6 +128,7 @@ target_link_libraries(unit_tests
     rpc
     net
     wallet
+    wallet_api
     p2p
     version
     Boost::thread

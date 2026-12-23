@@ -1982,12 +1982,27 @@ PendingTransaction *WalletImpl::createTransactionMultDest(const std::vector<std:
         bool error = false;
         auto w = wallet();
         for (size_t i = 0; i < dst_addr.size() && !error; i++) {
-            std::optional<std::string> address = w->resolve_address(dst_addr[i]);
-		    if(!cryptonote::get_account_address_from_str(info, m_wallet_ptr->nettype(), *address)) {
-                // TODO: copy-paste 'if treating as an address fails, try as url' from simplewallet.cpp:1982
-                setStatusError(tr("Invalid destination address"));
-                error = true;
-                break;
+            // A BNS record is encrypted with a key derived from the name alone, so whoever answers the
+            // bns_resolve request can return a valid-looking record pointing anywhere. Resolve names
+            // only through a trusted daemon, as the CLI and wallet RPC do; a raw address needs no
+            // daemon at all.
+            if (!cryptonote::get_account_address_from_str(info, m_wallet_ptr->nettype(), dst_addr[i])) {
+                if (!bns::validate_bns_name(tools::lowercase_ascii_string(dst_addr[i]))) {
+                    setStatusError(tr("Invalid destination address"));
+                    error = true;
+                    break;
+                }
+                if (!w->is_trusted_daemon()) {
+                    setStatusError(tr("BNS names can only be resolved with a trusted daemon"));
+                    error = true;
+                    break;
+                }
+                std::optional<std::string> address = w->resolve_address(dst_addr[i]);
+                if (!address || !cryptonote::get_account_address_from_str(info, m_wallet_ptr->nettype(), *address)) {
+                    setStatusError(tr("Invalid destination address"));
+                    error = true;
+                    break;
+                }
             }
             if (info.has_payment_id) {
                 if (!extra_nonce.empty()) {
