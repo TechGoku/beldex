@@ -1037,6 +1037,7 @@ void erase_multisig_k(std::vector<rct::key> &ks)
   memwipe(ks.data(), ks.size() * sizeof(rct::key));
   ks.clear();
 }
+
 } //namespace
 
 namespace tools
@@ -9465,6 +9466,17 @@ bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs, std::vector<crypto
 
     THROW_WALLET_EXCEPTION_IF(get_transaction_prefix_hash (tx) != get_transaction_prefix_hash(ptx.tx),
         error::wallet_internal_error, "Transaction prefix does not match data");
+
+    // The prefix hash leaves out the RingCT output side (output commitments, encrypted amounts,
+    // fee), so a matching prefix does not prove the set pays what we reviewed. Bind our signature
+    // to the outputs we just rebuilt from the construction data: refuse the whole set unless every
+    // signature variant carries that same output base, so a preparing wallet cannot show one
+    // payment and collect our share for another.
+    for (const auto &sig: ptx.multisig_sigs)
+      THROW_WALLET_EXCEPTION_IF(!multisig_rct_base_matches(tx.rct_signatures, sig.sigs),
+          error::wallet_internal_error,
+          "Refusing to sign: the transaction's amounts or outputs do not match the transaction "
+          "you reviewed. The preparing wallet may be trying to redirect funds.");
 
     // Tests passed, sign
     std::vector<unsigned int> indices;
@@ -18544,6 +18556,40 @@ rct::key wallet2::get_multisig_k(size_t idx, const std::unordered_set<rct::key> 
   }
   THROW_WALLET_EXCEPTION(tools::error::multisig_export_needed);
   return rct::zero();
+}
+//----------------------------------------------------------------------------------------------------
+// The transaction prefix hash does not cover the RingCT base (native output amounts are even
+// zeroed before it is taken), so a multisig co-signer that only checks the prefix can be shown
+// one set of amounts in the construction data while signing over a different set supplied in the
+// transaction's rct_signatures. sign_multisig_tx calls this to compare the base it rebuilds from
+// the reviewed data with the base in the set, and refuses to sign on any mismatch. It compares the
+// fields the set actually carries that fix how much each output is worth: the type, the fee, the
+// output commitments (outPk.mask) and the encrypted amounts (ecdhInfo.amount). In multisig these
+// are derived deterministically from the shared transaction key, so every signer rebuilds them
+// identically. Fields the set does not carry are not compared: outPk.dest (the output one-time
+// key, restored from tx.vout and already covered by the prefix-hash check) and ecdhInfo.mask (not
+// serialised for CLSAG). So are two fields that legitimately differ between signers: the ring
+// signature scalars, which accumulate as each co-signer adds its share, and the input
+// pseudo-outputs, whose masks are freshly random in each construction (genRctSimple) and only
+// balance inputs against outputs - they cannot by themselves redirect funds, which live entirely
+// in the output commitments and encrypted amounts.
+bool wallet2::multisig_rct_base_matches(const rct::rctSig &rebuilt, const rct::rctSig &supplied)
+{
+  if (rebuilt.type != supplied.type)
+    return false;
+  if (rebuilt.txnFee != supplied.txnFee)
+    return false;
+  if (rebuilt.ecdhInfo.size() != supplied.ecdhInfo.size())
+    return false;
+  for (size_t i = 0; i < rebuilt.ecdhInfo.size(); ++i)
+    if (rebuilt.ecdhInfo[i].amount != supplied.ecdhInfo[i].amount)
+      return false;
+  if (rebuilt.outPk.size() != supplied.outPk.size())
+    return false;
+  for (size_t i = 0; i < rebuilt.outPk.size(); ++i)
+    if (rebuilt.outPk[i].mask != supplied.outPk[i].mask)
+      return false;
+  return true;
 }
 //----------------------------------------------------------------------------------------------------
 rct::multisig_kLRki wallet2::get_multisig_kLRki(size_t n, const rct::key &k) const

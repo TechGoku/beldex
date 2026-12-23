@@ -62,6 +62,7 @@ add_executable(unit_tests
   multisig.cpp
   multisig_tokens.cpp
   multisig_zero_nonce.cpp
+  multisig_tx_binding.cpp
   coinbase_zero_payouts.cpp
   net.cpp
   node_server.cpp

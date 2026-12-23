@@ -95,6 +95,7 @@
 class Serialization_portability_wallet_Test;
 class wallet_accessor_test;
 class multisig_nonce_accessor;
+class multisig_binding_accessor;
 
 BELDEX_RPC_DOC_INTROSPECT
 namespace tools
@@ -260,6 +261,7 @@ private:
     friend class ::Serialization_portability_wallet_Test;
     friend class ::wallet_accessor_test;
     friend class ::multisig_nonce_accessor;
+    friend class ::multisig_binding_accessor;
     friend class wallet_keys_unlocker;
     friend class wallet_device_callback;
   public:
@@ -1992,6 +1994,13 @@ private:
     rct::multisig_kLRki get_multisig_composite_kLRki(size_t n,  const std::unordered_set<crypto::public_key> &ignore_set, std::unordered_set<rct::key> &used_L, std::unordered_set<rct::key> &new_used_L) const;
     rct::multisig_kLRki get_multisig_kLRki(size_t n, const rct::key &k) const;
     rct::key get_multisig_k(size_t idx, const std::unordered_set<rct::key> &used_L);
+    // True when two RingCT signatures agree on the serialised output fields that fix how much each
+    // output is worth: type, fee, output commitments (outPk.mask) and encrypted amounts
+    // (ecdhInfo.amount). Fields the set does not carry (outPk.dest, ecdhInfo.mask) and fields that
+    // legitimately differ between signers (ring signature scalars, random input pseudo-outputs) are
+    // ignored. Used before signing a multisig set to bind our signature to the outputs we rebuilt
+    // from the reviewed construction data; see sign_multisig_tx.
+    static bool multisig_rct_base_matches(const rct::rctSig &rebuilt, const rct::rctSig &supplied);
     void update_multisig_rescan_info(const std::vector<std::vector<rct::key>> &multisig_k, const std::vector<std::vector<wallet::multisig_info>> &info, size_t n);
     bool add_rings(const crypto::chacha_key &key, const cryptonote::transaction_prefix &tx);
     bool add_rings(const cryptonote::transaction_prefix &tx);
