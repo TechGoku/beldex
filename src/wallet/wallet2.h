@@ -94,6 +94,7 @@
 
 class Serialization_portability_wallet_Test;
 class wallet_accessor_test;
+class multisig_nonce_accessor;
 
 BELDEX_RPC_DOC_INTROSPECT
 namespace tools
@@ -258,6 +259,7 @@ private:
   {
     friend class ::Serialization_portability_wallet_Test;
     friend class ::wallet_accessor_test;
+    friend class ::multisig_nonce_accessor;
     friend class wallet_keys_unlocker;
     friend class wallet_device_callback;
   public:

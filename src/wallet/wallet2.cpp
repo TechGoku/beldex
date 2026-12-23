@@ -1029,6 +1029,14 @@ crypto::chacha_key derive_cache_key(const crypto::chacha_key& keys_data_key, con
 }
 
   //-----------------------------------------------------------------
+// Drops a transfer's multisig nonces: wipes them, then removes them. Wiping alone left zero
+// entries in the list, and a zero nonce, selected by a co-signer through the identity point in
+// used_L, makes the signature reveal this wallet's key share.
+void erase_multisig_k(std::vector<rct::key> &ks)
+{
+  memwipe(ks.data(), ks.size() * sizeof(rct::key));
+  ks.clear();
+}
 } //namespace
 
 namespace tools
@@ -8710,7 +8718,7 @@ void wallet2::commit_tx(pending_tx& ptx, bool flash)
 
   // tx generated, get rid of used k values
   for (size_t idx: ptx.selected_transfers)
-    memwipe(m_transfers[idx].m_multisig_k.data(), m_transfers[idx].m_multisig_k.size() * sizeof(m_transfers[idx].m_multisig_k[0]));
+    erase_multisig_k(m_transfers[idx].m_multisig_k);
 
   //fee includes dust if dust policy specified it.
   LOG_PRINT_L1("Transaction successfully " << (flash ? "flashed. " : "sent. ") << txid
@@ -9239,7 +9247,7 @@ std::string wallet2::save_multisig_tx(multisig_tx_set txs)
   // txes generated, get rid of used k values
   for (size_t n = 0; n < txs.m_ptx.size(); ++n)
     for (size_t idx: txs.m_ptx[n].construction_data.selected_transfers)
-      memwipe(m_transfers[idx].m_multisig_k.data(), m_transfers[idx].m_multisig_k.size() * sizeof(m_transfers[idx].m_multisig_k[0]));
+      erase_multisig_k(m_transfers[idx].m_multisig_k);
 
   // zero out some data we don't want to share
   for (auto &ptx: txs.m_ptx)
@@ -9416,6 +9424,14 @@ bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs, std::vector<crypto
   for (const auto& ptx : exported_txs.m_ptx)
     THROW_WALLET_EXCEPTION_IF(pending_tx_has_tokens(ptx), error::multisig_tokens_unsupported);
 
+  // used_L names the nonces this wallet signs with. An honest proposer only lists points it got
+  // from our exported multisig info; the identity point stands for a zero nonce, which would
+  // reveal this wallet's key share in the signature.
+  for (const auto& ptx : exported_txs.m_ptx)
+    for (const auto& sig : ptx.multisig_sigs)
+      THROW_WALLET_EXCEPTION_IF(sig.used_L.count(rct::identity()), error::wallet_internal_error,
+          "Multisig transaction asks for a zero nonce (identity point in used_L); refusing to sign");
+
   const crypto::public_key local_signer = get_multisig_signer_public_key();
 
   THROW_WALLET_EXCEPTION_IF(exported_txs.m_signers.find(local_signer) != exported_txs.m_signers.end(),
@@ -9529,7 +9545,7 @@ bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs, std::vector<crypto
   // txes generated, get rid of used k values
   for (size_t n = 0; n < exported_txs.m_ptx.size(); ++n)
     for (size_t idx: exported_txs.m_ptx[n].construction_data.selected_transfers)
-      memwipe(m_transfers[idx].m_multisig_k.data(), m_transfers[idx].m_multisig_k.size() * sizeof(m_transfers[idx].m_multisig_k[0]));
+      erase_multisig_k(m_transfers[idx].m_multisig_k);
 
   exported_txs.m_signers.insert(get_multisig_signer_public_key());
 
@@ -18507,17 +18523,24 @@ rct::key wallet2::get_multisig_k(size_t idx, const std::unordered_set<rct::key> 
   CHECK_AND_ASSERT_THROW_MES(m_multisig, "Wallet is not multisig");
   CHECK_AND_ASSERT_THROW_MES(idx < m_transfers.size(), "idx out of range");
   auto &ks = m_transfers[idx].m_multisig_k;
-  for (auto it = ks.begin(); it != ks.end(); ++it)
+  for (auto it = ks.begin(); it != ks.end(); )
   {
+    // Never hand out a zero nonce: it makes the signature reveal this wallet's key share.
+    if (*it == rct::zero())
+    {
+      it = ks.erase(it);
+      continue;
+    }
     rct::key L;
     rct::scalarmultBase(L, *it);
-    if (used_L.find(L) != used_L.end())
+    if (L != rct::identity() && used_L.find(L) != used_L.end())
     {
       rct::key k = *it;
       memwipe(&*it, sizeof(rct::key));
       ks.erase(it);
       return k;
     }
+    ++it;
   }
   THROW_WALLET_EXCEPTION(tools::error::multisig_export_needed);
   return rct::zero();
@@ -18600,7 +18623,7 @@ cryptonote::blobdata wallet2::export_multisig()
   {
     transfer_details &td = m_transfers[n];
     crypto::key_image ki;
-    memwipe(td.m_multisig_k.data(), td.m_multisig_k.size() * sizeof(td.m_multisig_k[0]));
+    erase_multisig_k(td.m_multisig_k);
     info[n].m_LR.clear();
     info[n].m_partial_key_images.clear();
 

@@ -1886,6 +1886,7 @@ namespace rct {
             CHECK_AND_ASSERT_MES(indices[n] < rv.p.MGs[n].ss.size(), false, "Index out of range");
             CHECK_AND_ASSERT_MES(!rv.p.MGs[n].ss[indices[n]].empty(), false, "empty ss line");
             CHECK_AND_ASSERT_MES(sc_check(k[n].bytes) == 0, false, "Invalid k scalar");
+            CHECK_AND_ASSERT_MES(sc_isnonzero(k[n].bytes) != 0, false, "k scalar is zero");
             CHECK_AND_ASSERT_MES(sc_check(msout.c[n].bytes) == 0, false, "Invalid msout.c scalar");
             CHECK_AND_ASSERT_MES(sc_isnonzero(msout.c[n].bytes) != 0, false, "msout.c scalar is zero");
         }
@@ -1911,6 +1912,7 @@ namespace rct {
         for (size_t n = 0; n < indices.size(); ++n) {
             CHECK_AND_ASSERT_MES(indices[n] < rv.p.CLSAGs[n].s.size(), false, "Index out of range");
             CHECK_AND_ASSERT_MES(sc_check(k[n].bytes) == 0, false, "Invalid k scalar");
+            CHECK_AND_ASSERT_MES(sc_isnonzero(k[n].bytes) != 0, false, "k scalar is zero");
             CHECK_AND_ASSERT_MES(sc_check(msout.c[n].bytes) == 0, false, "Invalid msout.c scalar");
             CHECK_AND_ASSERT_MES(sc_isnonzero(msout.c[n].bytes) != 0, false, "msout.c scalar is zero");
             CHECK_AND_ASSERT_MES(sc_check(msout.mu_p[n].bytes) == 0, false, "Invalid msout.mu_p scalar");
