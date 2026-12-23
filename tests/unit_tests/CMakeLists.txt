@@ -64,6 +64,7 @@ add_executable(unit_tests
   multisig_zero_nonce.cpp
   multisig_tx_binding.cpp
   levin_message_limits.cpp
+  master_node_timestamp_reply.cpp
   coinbase_zero_payouts.cpp
   net.cpp
   node_server.cpp

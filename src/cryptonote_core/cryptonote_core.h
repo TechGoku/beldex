@@ -32,6 +32,9 @@
 
 #include <ctime>
 #include <future>
+#include <optional>
+#include <string>
+#include <vector>
 #include <chrono>
 #include <mutex>
 
@@ -111,6 +114,15 @@ namespace cryptonote
   extern quorumnet_send_flash_proc *quorumnet_send_flash;
 
   extern quorumnet_POS_relay_message_to_quorum_proc *quorumnet_POS_relay_message_to_quorum;
+
+  /// Reads the reply to a quorum.timestamp probe (see core::check_master_node_time). The reply comes
+  /// from another master node, which may be hostile: returns its clock only when the request
+  /// succeeded and the first data part is an integer of at most 20 characters. Anything else,
+  /// including a reply with no data parts at all, gives nullopt. Extra data parts are ignored.
+  std::optional<int64_t> parse_timestamp_reply(bool success, const std::vector<std::string>& data);
+
+  /// Seconds between our clock and a peer's, clamped to 65535.
+  uint16_t timestamp_variance(int64_t local_seconds, int64_t remote_seconds);
 
   /************************************************************************/
   /*                                                                      */

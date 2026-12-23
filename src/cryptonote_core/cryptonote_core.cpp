@@ -1787,6 +1787,23 @@ namespace cryptonote
     return semantic_check_result::ok;
   }
   //-----------------------------------------------------------------------------------------------
+  std::optional<int64_t> parse_timestamp_reply(bool success, const std::vector<std::string>& data)
+  {
+    if (!success || data.empty() || data[0].empty() || data[0].size() > 20)
+      return std::nullopt;
+    int64_t seconds;
+    if (!tools::parse_int(data[0], seconds))
+      return std::nullopt;
+    return seconds;
+  }
+  //-----------------------------------------------------------------------------------------------
+  uint16_t timestamp_variance(int64_t local_seconds, int64_t remote_seconds)
+  {
+    if (remote_seconds > local_seconds + 65535 || remote_seconds < local_seconds - 65535)
+      return 65535;
+    return static_cast<uint16_t>(std::abs(local_seconds - remote_seconds));
+  }
+  //-----------------------------------------------------------------------------------------------
   bool core::check_master_node_time()
   {
 
@@ -1807,34 +1824,36 @@ namespace cryptonote
         "quorum.timestamp",
         [this, pubkey](bool success, std::vector<std::string> data) {
           const time_t local_seconds = time(nullptr);
-          MDEBUG("Timestamp message received: " << data[0] <<", local time is: " << local_seconds);
-          if(success){
-            int64_t received_seconds;
-            if (tools::parse_int(data[0],received_seconds)){
-              uint16_t variance;
-              if (received_seconds > local_seconds + 65535 || received_seconds < local_seconds - 65535) {
-                variance = 65535;
-              } else {
-                variance = std::abs(local_seconds - received_seconds);
-              }
-              std::lock_guard<std::mutex> lk(m_mn_timestamp_mutex);
-              // Records the variance into the record of our performance (m_mn_times)
-              master_nodes::timesync_entry entry{variance <= master_nodes::THRESHOLD_SECONDS_OUT_OF_SYNC};
-              m_mn_times.add(entry);
+          // The reply comes from another master node and is not trusted: it may carry no data
+          // parts at all, which used to crash this node when data[0] was read.
+          const auto received = parse_timestamp_reply(success, data);
+          if (!received) {
+            if (success)
+              MWARNING("Ignoring malformed quorum.timestamp reply from " << pubkey << " (" << data.size() << " data parts)");
+            else
+              MDEBUG("quorum.timestamp request to " << pubkey << " failed: " << (data.empty() ? std::string{"no reason"} : data[0]));
+            m_master_node_list.record_timestamp_participation(pubkey, false);
+            return;
+          }
+          const int64_t received_seconds = *received;
+          MDEBUG("Timestamp message received: " << received_seconds << ", local time is: " << local_seconds);
+          {
+            const uint16_t variance = timestamp_variance(local_seconds, received_seconds);
+            std::lock_guard<std::mutex> lk(m_mn_timestamp_mutex);
+            // Records the variance into the record of our performance (m_mn_times)
+            master_nodes::timesync_entry entry{variance <= master_nodes::THRESHOLD_SECONDS_OUT_OF_SYNC};
+            m_mn_times.add(entry);
 
-              // Counts the number of times we have been out of sync
-              if (m_mn_times.failures() > (m_mn_times.size() * master_nodes::MAXIMUM_EXTERNAL_OUT_OF_SYNC/100)) {
-                MWARNING("master node time might be out of sync");
-                // If we are out of sync record the other master node as in sync
-                m_master_node_list.record_timesync_status(pubkey, true);
-              } else {
-                m_master_node_list.record_timesync_status(pubkey, variance <= master_nodes::THRESHOLD_SECONDS_OUT_OF_SYNC);
-              }
+            // Counts the number of times we have been out of sync
+            if (m_mn_times.failures() > (m_mn_times.size() * master_nodes::MAXIMUM_EXTERNAL_OUT_OF_SYNC/100)) {
+              MWARNING("master node time might be out of sync");
+              // If we are out of sync record the other master node as in sync
+              m_master_node_list.record_timesync_status(pubkey, true);
             } else {
-              success = false;
+              m_master_node_list.record_timesync_status(pubkey, variance <= master_nodes::THRESHOLD_SECONDS_OUT_OF_SYNC);
             }
           }
-          m_master_node_list.record_timestamp_participation(pubkey, success);
+          m_master_node_list.record_timestamp_participation(pubkey, true);
         });
     }
     return true;
