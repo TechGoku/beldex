@@ -52,6 +52,8 @@ namespace cryptonote
     };
 
     state m_state{state_before_handshake};
+    // The Levin handler applies a small packet limit until this returns true.
+    bool handshake_complete() const noexcept { return m_state != state_before_handshake; }
     std::vector<crypto::hash> m_needed_objects;
     std::unordered_set<crypto::hash> m_requested_objects;
     std::unordered_set<uint64_t> m_requested_flash_heights;

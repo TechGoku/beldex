@@ -37,6 +37,19 @@ namespace epee
 {
   namespace net_utils
   {
+    /// Caps for every message parsed off a Levin (P2P) connection. Peers are unauthenticated (the
+    /// handshake needs only the public network id), and without caps one large message of empty
+    /// sections or fields allocates many times its size and can take a node down. The caps sit
+    /// above what any honest message within the packet limit can hold: the most object-heavy is a
+    /// block span or tx relay where every tx carries flash metadata, about 2.1 KB of wire data per
+    /// tx, so 100 MB fits ~47k sections, ~235k fields and ~212k strings. At the caps the decoded
+    /// objects cost about 45 MB of heap on top of the bytes themselves.
+    inline constexpr serialization::parse_limits levin_parse_limits{
+      65536,  // sections
+      262144, // fields
+      262144, // strings
+    };
+
     template<class t_arg, class t_result, class t_transport>
     bool invoke_remote_command2(int command, const t_arg& out_struct, t_result& result_struct, t_transport& transport)
     {
@@ -55,7 +68,7 @@ namespace epee
         return false;
       }
       serialization::portable_storage stg_ret;
-      if(!stg_ret.load_from_binary(buff_to_recv))
+      if(!stg_ret.load_from_binary(buff_to_recv, levin_parse_limits))
       {
         LOG_ERROR("Failed to load_from_binary on command " << command);
         return false;
@@ -99,7 +112,7 @@ namespace epee
         return false;
       }
       typename serialization::portable_storage stg_ret;
-      if(!stg_ret.load_from_binary(buff_to_recv))
+      if(!stg_ret.load_from_binary(buff_to_recv, levin_parse_limits))
       {
         LOG_ERROR("Failed to load_from_binary on command " << command);
         return false;
@@ -124,7 +137,7 @@ namespace epee
           return false;
         }
         serialization::portable_storage stg_ret;
-        if(!stg_ret.load_from_binary(buff))
+        if(!stg_ret.load_from_binary(buff, levin_parse_limits))
         {
           LOG_ERROR("Failed to load_from_binary on command " << command);
           cb(LEVIN_ERROR_FORMAT, std::move(result_struct), context);
@@ -170,7 +183,7 @@ namespace epee
     int buff_to_t_adapter(int command, const epee::span<const uint8_t> in_buff, std::string& buff_out, callback_t cb, t_context& context )
     {
       serialization::portable_storage strg;
-      if(!strg.load_from_binary(in_buff))
+      if(!strg.load_from_binary(in_buff, levin_parse_limits))
       {
         LOG_ERROR("Failed to load_from_binary in command " << command);
         return -1;
@@ -200,7 +213,7 @@ namespace epee
     int buff_to_t_adapter(t_owner* powner, int command, const epee::span<const uint8_t> in_buff, callback_t cb, t_context& context)
     {
       serialization::portable_storage strg;
-      if(!strg.load_from_binary(in_buff))
+      if(!strg.load_from_binary(in_buff, levin_parse_limits))
       {
         LOG_ERROR("Failed to load_from_binary in notify " << command);
         return -1;

@@ -38,8 +38,11 @@
 #include "../scope_leaver.h"
 #include "../int-util.h"
 
+#include <algorithm>
 #include <random>
 #include <chrono>
+#include <type_traits>
+#include <utility>
 
 #undef BELDEX_DEFAULT_LOG_CATEGORY
 #define BELDEX_DEFAULT_LOG_CATEGORY "net"
@@ -113,6 +116,15 @@ public:
 /************************************************************************/
 /*                                                                      */
 /************************************************************************/
+namespace detail
+{
+  // True for connection contexts that report handshake progress via handshake_complete().
+  template <typename T, typename = void>
+  constexpr bool has_handshake_complete = false;
+  template <typename T>
+  constexpr bool has_handshake_complete<T, std::void_t<decltype(std::declval<const T&>().handshake_complete())>> = true;
+}
+
 template<class t_connection_context = net_utils::connection_context_base>
 class async_protocol_handler
 {
@@ -371,6 +383,17 @@ public:
     m_config.m_pcommands_handler->callback(m_connection_context);
   }
 
+  // The packet limit for this connection right now. Until the peer has completed its handshake
+  // (for contexts that track it) a small limit applies: the handshake needs no stake or secret, but
+  // an unhandshaked connection should not be able to make us buffer and decode 100 MB.
+  uint64_t current_max_packet_size() const
+  {
+    if constexpr (detail::has_handshake_complete<t_connection_context>)
+      if (!m_connection_context.handshake_complete())
+        return std::min<uint64_t>(m_config.m_max_packet_size, LEVIN_INITIAL_MAX_PACKET_SIZE);
+    return m_config.m_max_packet_size;
+  }
+
   virtual bool handle_recv(const void* ptr, size_t cb)
   {
     if(m_close_called != 0)
@@ -381,13 +404,16 @@ public:
       return false;
     }
 
-    // these should never fail, but do runtime check for safety
-    CHECK_AND_ASSERT_MES(m_config.m_max_packet_size >= m_cache_in_buffer.size(), false, "Bad m_cache_in_buffer.size()");
-    CHECK_AND_ASSERT_MES(m_config.m_max_packet_size - m_cache_in_buffer.size() >= m_fragment_buffer.size(), false, "Bad m_cache_in_buffer.size() + m_fragment_buffer.size()");
+    const uint64_t max_packet_size = current_max_packet_size();
 
-    // flipped to subtraction; prevent overflow since m_max_packet_size is variable and public
-    if(cb > m_config.m_max_packet_size - m_cache_in_buffer.size() - m_fragment_buffer.size())
+    // these should never fail, but do runtime check for safety
+    CHECK_AND_ASSERT_MES(max_packet_size >= m_cache_in_buffer.size(), false, "Bad m_cache_in_buffer.size()");
+    CHECK_AND_ASSERT_MES(max_packet_size - m_cache_in_buffer.size() >= m_fragment_buffer.size(), false, "Bad m_cache_in_buffer.size() + m_fragment_buffer.size()");
+
+    // flipped to subtraction; prevent overflow since the packet limit is variable
+    if(cb > max_packet_size - m_cache_in_buffer.size() - m_fragment_buffer.size())
     {
+      MWARNING(m_connection_context.m_remote_address.str() << ": received data exceeds the " << max_packet_size << " byte packet limit, dropping connection");
       return false;
     }
 
@@ -539,8 +565,10 @@ public:
           m_cache_in_buffer.erase(sizeof(bucket_head2));
           m_state = stream_state_body;
           m_oponent_protocol_ver = m_current_head.m_protocol_version;
-          if(m_current_head.m_cb > m_config.m_max_packet_size)
+          // re-read: a handshake handled earlier in this loop raises the limit
+          if(const uint64_t limit = current_max_packet_size(); m_current_head.m_cb > limit)
           {
+            MWARNING(m_connection_context.m_remote_address.str() << ": packet of " << m_current_head.m_cb << " bytes exceeds the " << limit << " byte packet limit, dropping connection");
             return false;
           }
         }

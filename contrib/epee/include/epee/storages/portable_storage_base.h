@@ -58,6 +58,17 @@ namespace epee
 
     constexpr size_t MAX_STRING_LEN_POSSIBLE = 2000000000; //do not let string be so big
 
+    /// Caps on the heap objects one binary parse may create; 0 means no cap. The binary format
+    /// only bounds an array's element count by the bytes left, but an empty section costs one wire
+    /// byte and tens of bytes of heap, and a field a few wire bytes and over a hundred, so a large
+    /// message of empty entries would otherwise allocate many times its own size.
+    struct parse_limits
+    {
+      size_t max_sections = 0; ///< sections, as values or array elements (the root counts too)
+      size_t max_fields = 0;   ///< named entries across all sections
+      size_t max_strings = 0;  ///< string values, as values or array elements (not field names)
+    };
+
     struct section;
 
     template <typename T>

@@ -136,8 +136,10 @@ namespace epee
 
       //-------------------------------------------------------------------------------
       bool store_to_binary(std::string& target);
-      bool load_from_binary(const epee::span<const uint8_t> target);
-      bool load_from_binary(std::string_view target) { return load_from_binary(epee::strspan<uint8_t>(target)); }
+      /// Parses a binary blob. `limits` caps the heap objects the parse may create (default: no
+      /// caps); pass caps for data from untrusted peers, see parse_limits.
+      bool load_from_binary(const epee::span<const uint8_t> target, const parse_limits& limits = {});
+      bool load_from_binary(std::string_view target, const parse_limits& limits = {}) { return load_from_binary(epee::strspan<uint8_t>(target), limits); }
       bool dump_as_json(std::string& targetObj, size_t indent = 0, bool insert_newlines = true);
       bool load_from_json(std::string_view source);
 

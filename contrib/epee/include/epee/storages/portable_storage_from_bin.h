@@ -40,7 +40,7 @@ namespace epee
 
     struct throwable_buffer_reader
     {
-      throwable_buffer_reader(const void* ptr, size_t sz);
+      throwable_buffer_reader(const void* ptr, size_t sz, const parse_limits& limits = {});
       void read(void* target, size_t count);
       void read_sec_name(std::string& sce_name);
       template<class type_name>
@@ -71,14 +71,27 @@ namespace epee
         }
       };
 
+      // Counts one more object of a capped kind; throws once the cap (if any) is passed.
+      static void count_object(size_t& counter, size_t cap, const char* what)
+      {
+        ++counter;
+        CHECK_AND_ASSERT_THROW_MES(cap == 0 || counter <= cap,
+            "Wrong blob data in portable storage: more than " << cap << " " << what);
+      }
+
       const uint8_t* m_ptr;
       size_t m_count;
       size_t m_recursion_count;
+      parse_limits m_limits;
+      size_t m_sections = 0;
+      size_t m_fields = 0;
+      size_t m_strings = 0;
     };
 
-    inline throwable_buffer_reader::throwable_buffer_reader(const void* ptr, size_t sz)
+    inline throwable_buffer_reader::throwable_buffer_reader(const void* ptr, size_t sz, const parse_limits& limits)
+      : m_limits{limits}
     {
-      if(!ptr) 
+      if(!ptr)
         throw std::runtime_error("throwable_buffer_reader: ptr==nullptr");
       if(!sz)
         throw std::runtime_error("throwable_buffer_reader: sz==0");
@@ -217,19 +230,22 @@ namespace epee
     inline 
     void throwable_buffer_reader::read(section& sec)
     {
+      count_object(m_sections, m_limits.max_sections, "sections");
       sec.m_entries.clear();
       size_t count = read_varint();
       while(count--)
       {
+        count_object(m_fields, m_limits.max_fields, "fields");
         //read section name string
         std::string sec_name;
         read_sec_name(sec_name);
         sec.m_entries.insert(std::make_pair(sec_name, load_storage_entry()));
       }
     }
-    inline 
+    inline
     void throwable_buffer_reader::read(std::string& str)
     {
+      count_object(m_strings, m_limits.max_strings, "strings");
       size_t len = read_varint();
       CHECK_AND_ASSERT_THROW_MES(len < MAX_STRING_LEN_POSSIBLE, "to big string len value in storage: " << len);
       CHECK_AND_ASSERT_THROW_MES(m_count >= len, "string len count value " << len << " goes out of remain storage len " << m_count);

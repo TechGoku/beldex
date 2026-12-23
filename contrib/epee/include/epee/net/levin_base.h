@@ -73,6 +73,9 @@ namespace levin
 
 
 #define LEVIN_DEFAULT_MAX_PACKET_SIZE 100000000      //100MB by default
+// Packet limit for a connection that has not completed its handshake. The largest honest message
+// on such a connection is the handshake response (a peerlist of up to 250 entries, ~25 KB).
+#define LEVIN_INITIAL_MAX_PACKET_SIZE (256 * 1024)
 
 #define LEVIN_PACKET_REQUEST			0x00000001
 #define LEVIN_PACKET_RESPONSE		0x00000002
