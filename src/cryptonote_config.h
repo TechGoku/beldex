@@ -284,6 +284,8 @@ namespace feature {
   constexpr auto PRIVACY_TOKENS               = hf::hf22_privacy_tokens;
   // Coinbase master node payouts that round down to 0 are not written (and not expected).
   constexpr auto NO_ZERO_MN_COINBASE_PAYOUTS  = hf::hf22_privacy_tokens;
+  // The burn a tx declares in tx_extra must not exceed its fee (txnFee), whatever the tx type.
+  constexpr auto BURN_WITHIN_FEE              = hf::hf22_privacy_tokens;
 }
 
 enum network_type : uint8_t

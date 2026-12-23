@@ -72,6 +72,7 @@ struct beldex_name_system_update_mapping_non_existent_name_fails                
 struct beldex_name_system_update_mapping_invalid_signature                             : public test_chain_unit_base { bool generate(std::vector<test_event_entry>& events); };
 struct beldex_name_system_update_mapping_replay                                        : public test_chain_unit_base { bool generate(std::vector<test_event_entry>& events); };
 struct beldex_name_system_wrong_burn                                                   : public test_chain_unit_base { bool generate(std::vector<test_event_entry>& events); };
+struct beldex_name_system_burn_exceeds_fee                                             : public test_chain_unit_base { bool generate(std::vector<test_event_entry>& events); };
 struct beldex_name_system_wrong_version                                                : public test_chain_unit_base { bool generate(std::vector<test_event_entry>& events); };
 struct beldex_master_nodes_alt_quorums                                                : public test_chain_unit_base { bool generate(std::vector<test_event_entry>& events); };
 struct beldex_master_nodes_checkpoint_quorum_size                                     : public test_chain_unit_base { bool generate(std::vector<test_event_entry>& events); };

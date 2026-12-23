@@ -129,6 +129,7 @@ int main(int argc, char* argv[])
     GENERATE_AND_PLAY(beldex_name_system_update_mapping_invalid_signature);
     GENERATE_AND_PLAY(beldex_name_system_update_mapping_replay);
     GENERATE_AND_PLAY(beldex_name_system_wrong_burn);
+    GENERATE_AND_PLAY(beldex_name_system_burn_exceeds_fee);
     GENERATE_AND_PLAY(beldex_name_system_wrong_version);
     GENERATE_AND_PLAY(beldex_master_nodes_alt_quorums);
     GENERATE_AND_PLAY(beldex_master_nodes_checkpoint_quorum_size);

@@ -1082,11 +1082,12 @@ static bns_keys_t make_bns_keys(cryptonote::account_base const &src)
   bns_keys_t result             = {};
   result.owner                  = bns::make_monero_owner(src.get_keys().m_account_address, false /*is_subaddress*/);
   result.bchat_value.len      = bns::BCHAT_PUBLIC_KEY_BINARY_LENGTH;
-  result.wallet_value.len       = sizeof(src.get_keys().m_account_address);
+  result.wallet_value.len       = bns::WALLET_ACCOUNT_BINARY_LENGTH_NO_PAYMENT_ID; // type byte + spend + view key
   result.belnet_value.len      = sizeof(result.owner.wallet.address.m_spend_public_key);
   result.eth_addr_value.len      = bns::ETH_ADDR_BINARY_LENGTH;
   memcpy(&result.bchat_value.buffer[0] + 1, &result.owner.wallet.address.m_spend_public_key, result.belnet_value.len);
-  memcpy(&result.wallet_value.buffer[0], (char *)&src.get_keys().m_account_address, result.wallet_value.len);
+  result.wallet_value.buffer[0] = bns::BNS_WALLET_TYPE_PRIMARY;
+  memcpy(&result.wallet_value.buffer[1], (char *)&src.get_keys().m_account_address, sizeof(src.get_keys().m_account_address));
 
   // NOTE: Just needs a 32 byte key. Reuse spend key
   memcpy(&result.belnet_value.buffer[0], (char *)&result.owner.wallet.address.m_spend_public_key, result.belnet_value.len);
@@ -2552,6 +2553,128 @@ bool beldex_name_system_wrong_burn::generate(std::vector<test_event_entry> &even
       }
     }
   }
+  return true;
+}
+
+// A BNS buy, renew or owner update declares its burn in tx_extra, and validation only checked that
+// the declared burn matched the required amount, never that the fee covers it. The pool's fee check
+// does not run for txs that arrive in a block, so a block producer could include a BNS tx declaring
+// the full burn but paying almost no fee. From HF22 every tx must have burn <= fee. Each crafted tx
+// below reaches the node the way a block's txs do and is mined into a block: accepted at HF21,
+// rejected at HF22; honest txs, and a fee exactly equal to the burn, are accepted at HF22.
+bool beldex_name_system_burn_exceeds_fee::generate(std::vector<test_event_entry> &events)
+{
+  using cryptonote::hf;
+  constexpr uint64_t HF22_HEIGHT = 400;
+  // Genesis is a v1 block, so v7 starts at height 1. The node under test reads the same table from
+  // the test events when it starts; the generator runs before that and needs it now.
+  std::vector<cryptonote::hard_fork> hard_forks{
+      {hf::hf7, 0, 1}, {hf::hf15_flash, 0, 2}, {hf::hf21_bulletproof_plus, 0, 62}, {hf::hf22_privacy_tokens, 0, HF22_HEIGHT}};
+  cryptonote::fakechain_hardforks = hard_forks;
+  beldex_chain_generator gen(events, hard_forks);
+  cryptonote::account_base const miner = gen.first_miner_;
+  cryptonote::account_base const payer = gen.add_account(); // owns and pays for every BNS tx below
+  cryptonote::account_base const bob = gen.add_account();
+  gen.add_blocks_until_version(hf::hf21_bulletproof_plus);
+  gen.add_mined_money_unlock_blocks();
+
+  // The generator treats every tx given to the node as spending its inputs, including txs in blocks
+  // that are expected to be rejected, so give the payer many separate outputs: one funding tx per
+  // block, spaced past the lock on the miner's change.
+  for (int i = 0; i < 16; ++i)
+  {
+    cryptonote::transaction fund = gen.create_tx(miner, payer.get_keys().m_account_address, 400 * beldex::COIN, TESTS_DEFAULT_FEE);
+    gen.add_tx(fund, true /*can_be_added_to_blockchain*/, "funding the payer");
+    gen.create_and_add_next_block({fund});
+    gen.add_n_blocks(10); // change outputs stay locked for 10 blocks
+  }
+
+  bns::mapping_years const years = bns::mapping_years::bns_1year;
+  bns_keys_t const keys = make_bns_keys(payer);
+  bns::generic_owner const bob_owner = bns::make_monero_owner(bob.get_keys().m_account_address, false /*subaddress*/);
+
+  // Delivers `tx` the way a block's txs reach a node (kept_by_block: the pool keeps it even when its
+  // checks fail, and skips the fee check), then mines it into the next block.
+  auto in_block = [&](cryptonote::transaction const &tx, bool block_ok, std::string const &msg) {
+    gen.add_tx(tx, true /*can_be_added_to_blockchain*/, "", true /*kept_by_block*/);
+    gen.create_and_add_next_block({tx}, nullptr, block_ok, msg);
+  };
+  // A standard tx declaring a burn larger than its fee.
+  auto standard_overburn = [&]() {
+    std::vector<uint8_t> extra;
+    cryptonote::add_burned_amount_to_tx_extra(extra, 10 * beldex::COIN);
+    cryptonote::transaction tx;
+    beldex_tx_builder(events, tx, gen.top().block, payer, payer.get_keys().m_account_address, beldex::COIN, gen.get_hf_version_at(gen.height() + 1))
+        .with_fee(TESTS_DEFAULT_FEE)
+        .with_extra(extra)
+        .build();
+    return tx;
+  };
+  auto buy = [&](std::string const &name, std::optional<uint64_t> fee) {
+    return gen.create_beldex_name_system_tx(payer, gen.hardfork(), years, name, keys.bchat_value, keys.wallet_value, keys.belnet_value, keys.eth_addr_value,
+                                            nullptr /*owner*/, nullptr /*backup_owner*/, std::nullopt /*burn: required*/, fee);
+  };
+  auto renew = [&](std::string const &name, std::optional<uint64_t> fee) {
+    return gen.create_beldex_name_system_tx_renew(payer, gen.hardfork(), years, name, nullptr /*signature*/, std::nullopt /*burn: required*/, fee);
+  };
+  auto give_to_bob = [&](std::string const &name, std::optional<uint64_t> fee) {
+    uint64_t const burn = bns::burn_needed(gen.get_hf_version_at(gen.height() + 1), bns::mapping_years::update_owner_record);
+    return gen.create_beldex_name_system_tx_update(payer, gen.hardfork(), bns::mapping_type::belnet, name, nullptr, nullptr, nullptr, nullptr,
+                                                   &bob_owner, nullptr /*backup_owner*/, nullptr /*signature*/, false /*use_asserts*/, burn, fee);
+  };
+  auto required = [&]() { return bns::burn_needed(gen.get_hf_version_at(gen.height() + 1), years); };
+
+  // ── Before HF22: the gap exists ─────────────────────────────────────────────────────────────
+  in_block(buy("prefork.bdx", TESTS_DEFAULT_FEE), true,
+           "Before HF22 a BNS buy whose fee does not cover the declared burn is still accepted in a block");
+  in_block(standard_overburn(), true,
+           "Before HF22 a standard tx declaring a burn above its fee is still accepted in a block");
+  std::string const prefork_hash = bns::name_to_base64_hash("prefork.bdx");
+  beldex_register_callback(events, "prefork_name_registered", [=](cryptonote::core &c, size_t) {
+    DEFINE_TESTS_ERROR_CONTEXT("prefork_name_registered");
+    CHECK_TEST_CONDITION(c.get_blockchain_storage().name_system_db().get_mapping(prefork_hash).loaded);
+    return true;
+  });
+  if (gen.height() + 1 >= HF22_HEIGHT)
+  {
+    MERROR("pre-fork steps ran past the HF22 height; raise HF22_HEIGHT");
+    return false;
+  }
+
+  // ── From HF22: burn must be <= fee ───────────────────────────────────────────────────────────
+  // Every crafted tx below would be valid but for its fee (the renew and owner update target a live
+  // name owned by the payer), so its rejection comes from the burn <= fee rule alone.
+  gen.add_blocks_until_version(hf::hf22_privacy_tokens);
+  in_block(buy("honest.bdx", std::nullopt), true, "From HF22 an honest BNS buy is accepted");
+  in_block(buy("cheap.bdx", TESTS_DEFAULT_FEE), false,
+           "From HF22 a BNS buy whose fee does not cover the declared burn is rejected");
+  in_block(buy("cheap.bdx", required() - 1), false,
+           "From HF22 a BNS buy with a fee one atomic unit below the burn is rejected");
+  in_block(renew("honest.bdx", TESTS_DEFAULT_FEE), false,
+           "From HF22 a BNS renew whose fee does not cover the declared burn is rejected");
+  in_block(give_to_bob("honest.bdx", TESTS_DEFAULT_FEE), false,
+           "From HF22 a BNS owner update whose fee does not cover the declared burn is rejected");
+  in_block(standard_overburn(), false,
+           "From HF22 a standard tx declaring a burn above its fee is rejected");
+
+  // Honest txs, and a fee exactly equal to the burn, are accepted.
+  in_block(buy("exact.bdx", required()), true, "From HF22 a BNS buy whose fee equals the burn is accepted");
+  in_block(renew("honest.bdx", std::nullopt), true, "From HF22 an honest BNS renew is accepted");
+  in_block(give_to_bob("honest.bdx", std::nullopt), true, "From HF22 an honest BNS owner update is accepted");
+
+  std::string const cheap_hash = bns::name_to_base64_hash("cheap.bdx");
+  std::string const exact_hash = bns::name_to_base64_hash("exact.bdx");
+  std::string const honest_hash = bns::name_to_base64_hash("honest.bdx");
+  beldex_register_callback(events, "postfork_names", [=](cryptonote::core &c, size_t) {
+    DEFINE_TESTS_ERROR_CONTEXT("postfork_names");
+    auto &db = c.get_blockchain_storage().name_system_db();
+    CHECK_TEST_CONDITION(!db.get_mapping(cheap_hash).loaded);
+    CHECK_TEST_CONDITION(db.get_mapping(exact_hash).loaded);
+    bns::mapping_record honest = db.get_mapping(honest_hash);
+    CHECK_TEST_CONDITION(honest.loaded);
+    CHECK_TEST_CONDITION(honest.owner == bob_owner);
+    return true;
+  });
   return true;
 }
 

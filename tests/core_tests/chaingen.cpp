@@ -618,7 +618,8 @@ cryptonote::transaction beldex_chain_generator::create_beldex_name_system_tx(cry
                                                                          bns::mapping_value const &value_eth_addr,
                                                                          bns::generic_owner const *owner,
                                                                          bns::generic_owner const *backup_owner,
-                                                                         std::optional<uint64_t> burn_override) const
+                                                                         std::optional<uint64_t> burn_override,
+                                                                         std::optional<uint64_t> fee_override) const
 {
   bns::generic_owner generic_owner = {};
   if (owner)
@@ -666,7 +667,7 @@ cryptonote::transaction beldex_chain_generator::create_beldex_name_system_tx(cry
   beldex_tx_builder(events_, result, head, src /*from*/, src.get_keys().m_account_address, 0 /*amount*/, new_hf_version)
       .with_tx_type(cryptonote::txtype::beldex_name_system)
       .with_extra(extra)
-      .with_fee(burn + TESTS_DEFAULT_FEE)
+      .with_fee(fee_override.value_or(burn + TESTS_DEFAULT_FEE))
       .build();
 
   return result;
@@ -683,7 +684,9 @@ cryptonote::transaction beldex_chain_generator::create_beldex_name_system_tx_upd
                                                                                 bns::generic_owner const *owner,
                                                                                 bns::generic_owner const *backup_owner,
                                                                                 bns::generic_signature *signature,
-                                                                                bool use_asserts) const
+                                                                                bool use_asserts,
+                                                                                std::optional<uint64_t> burn,
+                                                                                std::optional<uint64_t> fee_override) const
 {
   auto lcname = tools::lowercase_ascii_string(name);
   crypto::hash name_hash = bns::name_to_hash(lcname);
@@ -758,6 +761,8 @@ cryptonote::transaction beldex_chain_generator::create_beldex_name_system_tx_upd
   std::vector<uint8_t> extra;
   cryptonote::tx_extra_beldex_name_system data = cryptonote::tx_extra_beldex_name_system::make_update(*signature, name_hash, encrypted_bchat_value.to_view(), encrypted_wallet_value.to_view(), encrypted_belnet_value.to_view(), encrypted_eth_addr_value.to_view(), owner, backup_owner, prev_txid);
   cryptonote::add_beldex_name_system_to_tx_extra(extra, data);
+  if (burn) // an owner update carries a burn
+    cryptonote::add_burned_amount_to_tx_extra(extra, *burn);
 
   cryptonote::block const &head = top().block;
   uint64_t new_height           = get_block_height(top().block) + 1;
@@ -767,7 +772,7 @@ cryptonote::transaction beldex_chain_generator::create_beldex_name_system_tx_upd
   beldex_tx_builder(events_, result, head, src /*from*/, src.get_keys().m_account_address, 0 /*amount*/, new_hf_version)
       .with_tx_type(cryptonote::txtype::beldex_name_system)
       .with_extra(extra)
-      .with_fee(TESTS_DEFAULT_FEE)
+      .with_fee(fee_override.value_or(burn.value_or(0) + TESTS_DEFAULT_FEE))
       .build();
 
   return result;
@@ -797,7 +802,8 @@ cryptonote::transaction beldex_chain_generator::create_beldex_name_system_tx_ren
                                                                                bns::mapping_years mapping_years,
                                                                                std::string const &name,
                                                                                bns::generic_signature *signature,
-                                                                               std::optional<uint64_t> burn_override) const
+                                                                               std::optional<uint64_t> burn_override,
+                                                                               std::optional<uint64_t> fee_override) const
 {
   auto lcname = tools::lowercase_ascii_string(name);
   crypto::hash name_hash = bns::name_to_hash(lcname);
@@ -815,7 +821,7 @@ cryptonote::transaction beldex_chain_generator::create_beldex_name_system_tx_ren
   if (!signature)
   {
     signature = &signature_;
-    auto data = bns::tx_extra_signature(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,prev_txid);
+    auto data = bns::tx_extra_signature({}, {}, {}, {}, nullptr, nullptr, prev_txid); // a renew carries no values (string_view from nullptr is UB)
     crypto::hash hash{};
     if (!data.empty())
         crypto_generichash(reinterpret_cast<unsigned char*>(hash.data), sizeof(hash), reinterpret_cast<const unsigned char*>(data.data()), data.size(), nullptr, 0);
@@ -834,7 +840,7 @@ cryptonote::transaction beldex_chain_generator::create_beldex_name_system_tx_ren
   beldex_tx_builder(events_, result, head, src /*from*/, src.get_keys().m_account_address, 0 /*amount*/, new_hf_version)
       .with_tx_type(cryptonote::txtype::beldex_name_system)
       .with_extra(extra)
-      .with_fee(burn + TESTS_DEFAULT_FEE)
+      .with_fee(fee_override.value_or(burn + TESTS_DEFAULT_FEE))
       .build();
 
   return result;

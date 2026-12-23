@@ -4080,6 +4080,22 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
       }
     }
     
+    // The burn declared in tx_extra is paid out of the fee, so it can never exceed the fee. Only
+    // some tx types checked this (coin_burn, tokens); a BNS buy, renew or owner update only checked
+    // that the declared burn matched the required amount, so a block producer could include one that
+    // declared the full burn but paid almost no fee (the pool's fee check does not run for txs that
+    // arrive in a block). Enforce it for every tx from the fork.
+    if (hf_version >= feature::BURN_WITHIN_FEE)
+    {
+      const uint64_t burn = cryptonote::get_burned_amount_from_tx_extra(tx.extra, hf_version);
+      if (burn > rv.txnFee)
+      {
+        tvc.m_verbose_error = "Burn amount must be <= fee (burn " + std::to_string(burn) + ", fee " + std::to_string(rv.txnFee) + ")";
+        MERROR_VER("Failed to validate TX burn: " << tvc.m_verbose_error);
+        return false;
+      }
+    }
+
     if (tx.type == txtype::beldex_name_system)
     {
       uint64_t height = get_current_blockchain_height();
