@@ -277,8 +277,10 @@ public:
     bool setUserNote(const std::string &txid, const std::string &note) override;
     std::string getUserNote(const std::string &txid) const override;
     std::string getTxKey(const std::string &txid) const override;
+    bool checkTxKey(const std::string &txid, std::string_view tx_key, const std::string &address, uint64_t &received, std::vector<std::pair<std::string, uint64_t>> &tokenReceived, bool &in_pool, uint64_t &confirmations) override;
     bool checkTxKey(const std::string &txid, std::string_view tx_key, const std::string &address, uint64_t &received, bool &in_pool, uint64_t &confirmations) override;
     std::string getTxProof(const std::string &txid, const std::string &address, const std::string &message) const override;
+    bool checkTxProof(const std::string &txid, const std::string &address, const std::string &message, const std::string &signature, bool &good, uint64_t &received, std::vector<std::pair<std::string, uint64_t>> &tokenReceived, bool &in_pool, uint64_t &confirmations) override;
     bool checkTxProof(const std::string &txid, const std::string &address, const std::string &message, const std::string &signature, bool &good, uint64_t &received, bool &in_pool, uint64_t &confirmations) override;
     std::string getSpendProof(const std::string &txid, const std::string &message) const override;
     bool checkSpendProof(const std::string &txid, const std::string &message, const std::string &signature, bool &good) const override;

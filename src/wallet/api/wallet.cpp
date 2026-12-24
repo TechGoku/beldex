@@ -3567,9 +3567,28 @@ std::string WalletImpl::getTxKey(const std::string &txid_str) const
     }
 }
 
+// A token amount map as wallet2 reports it, in the shape the public API uses
+// elsewhere (see TransactionInfo::tokenAmounts): hex token id and amount.
+static std::vector<std::pair<std::string, uint64_t>> to_api_token_amounts(const std::map<crypto::token_id, uint64_t> &token_received)
+{
+    std::vector<std::pair<std::string, uint64_t>> out;
+    out.reserve(token_received.size());
+    for (const auto &[token_id, amount] : token_received)
+        out.emplace_back(tools::type_to_hex(token_id), amount);
+    return out;
+}
+
 EXPORT
 bool WalletImpl::checkTxKey(const std::string &txid_str, std::string_view tx_key_str, const std::string &address_str, uint64_t &received, bool &in_pool, uint64_t &confirmations)
 {
+    std::vector<std::pair<std::string, uint64_t>> token_received;
+    return checkTxKey(txid_str, tx_key_str, address_str, received, token_received, in_pool, confirmations);
+}
+
+EXPORT
+bool WalletImpl::checkTxKey(const std::string &txid_str, std::string_view tx_key_str, const std::string &address_str, uint64_t &received, std::vector<std::pair<std::string, uint64_t>> &tokenReceived, bool &in_pool, uint64_t &confirmations)
+{
+    tokenReceived.clear();
     crypto::hash txid;
     if (!tools::hex_to_type(txid_str, txid))
     {
@@ -3604,6 +3623,7 @@ bool WalletImpl::checkTxKey(const std::string &txid_str, std::string_view tx_key
     {
         std::map<crypto::token_id, uint64_t> token_received;
         wallet()->check_tx_key(txid, tx_key, additional_tx_keys, info.address, received, in_pool, confirmations, token_received);
+        tokenReceived = to_api_token_amounts(token_received);
         clearStatus();
         return true;
     }
@@ -3649,6 +3669,14 @@ std::string WalletImpl::getTxProof(const std::string &txid_str, const std::strin
 EXPORT
 bool WalletImpl::checkTxProof(const std::string &txid_str, const std::string &address_str, const std::string &message, const std::string &signature, bool &good, uint64_t &received, bool &in_pool, uint64_t &confirmations)
 {
+    std::vector<std::pair<std::string, uint64_t>> token_received;
+    return checkTxProof(txid_str, address_str, message, signature, good, received, token_received, in_pool, confirmations);
+}
+
+EXPORT
+bool WalletImpl::checkTxProof(const std::string &txid_str, const std::string &address_str, const std::string &message, const std::string &signature, bool &good, uint64_t &received, std::vector<std::pair<std::string, uint64_t>> &tokenReceived, bool &in_pool, uint64_t &confirmations)
+{
+    tokenReceived.clear();
     crypto::hash txid;
     if (!tools::hex_to_type(txid_str, txid))
     {
@@ -3667,6 +3695,7 @@ bool WalletImpl::checkTxProof(const std::string &txid_str, const std::string &ad
     {
         std::map<crypto::token_id, uint64_t> token_received;
         good = wallet()->check_tx_proof(txid, info.address, info.is_subaddress, message, signature, received, in_pool, confirmations, token_received);
+        tokenReceived = to_api_token_amounts(token_received);
         clearStatus();
         return true;
     }

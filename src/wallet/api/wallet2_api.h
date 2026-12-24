@@ -1262,8 +1262,32 @@ struct Wallet
      */
     virtual std::string getUserNote(const std::string &txid) const = 0;
     virtual std::string getTxKey(const std::string &txid) const = 0;
+    /*!
+     * \brief checkTxKey - what `address` received in `txid`, shown by the transaction's secret key
+     * \param received      BDX received, in atomic units. Privacy-token amounts are never included.
+     * \param tokenReceived privacy tokens received: token id (hex) and the amount in atomic units
+     *                      of that token, one entry per token. Empty when only BDX was received.
+     * \return true if the key and address parsed and the transaction was found, false otherwise
+     *         (the status carries the error). A true return with received == 0 and an empty
+     *         tokenReceived means the transaction pays this address nothing.
+     */
+    virtual bool checkTxKey(const std::string &txid, std::string_view tx_key, const std::string &address, uint64_t &received, std::vector<std::pair<std::string, uint64_t>> &tokenReceived, bool &in_pool, uint64_t &confirmations) = 0;
+    //! As above, without the privacy-token amounts: a transaction that pays this address only in
+    //! tokens reports received == 0. Use the overload with tokenReceived to see token payments.
     virtual bool checkTxKey(const std::string &txid, std::string_view tx_key, const std::string &address, uint64_t &received, bool &in_pool, uint64_t &confirmations) = 0;
     virtual std::string getTxProof(const std::string &txid, const std::string &address, const std::string &message) const = 0;
+    /*!
+     * \brief checkTxProof - what `address` received in `txid`, shown by a payment proof
+     * \param good          true when the proof is valid for this address. It says nothing about
+     *                      the amount or the asset: check received and tokenReceived.
+     * \param received      BDX received, in atomic units. Privacy-token amounts are never included.
+     * \param tokenReceived privacy tokens received: token id (hex) and the amount in atomic units
+     *                      of that token, one entry per token. Empty when only BDX was received.
+     * \return true if the inputs parsed and the proof was checked, false otherwise
+     */
+    virtual bool checkTxProof(const std::string &txid, const std::string &address, const std::string &message, const std::string &signature, bool &good, uint64_t &received, std::vector<std::pair<std::string, uint64_t>> &tokenReceived, bool &in_pool, uint64_t &confirmations) = 0;
+    //! As above, without the privacy-token amounts: a transaction that pays this address only in
+    //! tokens reports good == true and received == 0. Use the overload with tokenReceived.
     virtual bool checkTxProof(const std::string &txid, const std::string &address, const std::string &message, const std::string &signature, bool &good, uint64_t &received, bool &in_pool, uint64_t &confirmations) = 0;
     virtual std::string getSpendProof(const std::string &txid, const std::string &message) const = 0;
     virtual bool checkSpendProof(const std::string &txid, const std::string &message, const std::string &signature, bool &good) const = 0;
