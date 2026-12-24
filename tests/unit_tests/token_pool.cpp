@@ -235,6 +235,26 @@ protected:
       throw std::runtime_error("Cannot encode burning tx");
     return result;
   }
+  // A BNS tx for `name`: a buy, or an update of an existing record. Its signature is not
+  // checked here; only spend validation is substituted and this fixture never reaches the
+  // name database.
+  transaction bns_tx(bool buy, unsigned name, uint64_t nonce)
+  {
+    transaction result = tx(0, 1, nonce);
+    result.type = txtype::beldex_name_system;
+    result.extra.clear();
+    crypto::hash name_hash{};
+    name_hash.data[0] = static_cast<char>(name);
+    bns::generic_owner owner{};
+    owner.type = bns::generic_owner_sig_type::monero;
+    const auto entry = buy
+        ? tx_extra_beldex_name_system::make_buy(owner, nullptr, bns::mapping_years::bns_1year,
+              name_hash, "bchat", "", "", "", crypto::null_hash)
+        : tx_extra_beldex_name_system::make_update(bns::generic_signature{}, name_hash,
+              "bchat", "", "", "", nullptr, nullptr, crypto::null_hash);
+    add_beldex_name_system_to_tx_extra(result.extra, entry);
+    return result;
+  }
   // The reward of a template built for `version`.
   uint64_t template_reward(hf version)
   {
@@ -432,6 +452,31 @@ TEST_F(TokenPool, SameTokenPairsConflictExceptBurnsIncludingReorgRestores)
         }
       }
       // Template selection skips any loser; it must not mutate pool contents.
+      EXPECT_EQ(pool.get_transactions_count(), 3);
+      clear();
+    }
+}
+
+// Two BNS txs for one name cannot both be valid in one block: the second buy
+// finds the name taken, and the second update finds its prev_txid replaced.
+// The template must hold at most one per name whatever the BNS type; two
+// updates of one name slipped past the buy-only rule and the block they were
+// put into failed to validate.
+TEST_F(TokenPool, OneBnsTxPerNameInATemplateWhateverItsType)
+{
+  for (bool first_buy : {false, true})
+    for (bool second_buy : {false, true})
+    {
+      SCOPED_TRACE("first_buy=" + std::to_string(first_buy) + " second_buy=" + std::to_string(second_buy));
+      const auto a = insert(bns_tx(first_buy, 1, 1), 1);
+      const auto b = insert(bns_tx(second_buy, 1, 2), 2);
+      const auto other = insert(bns_tx(second_buy, 2, 3), 3);
+      const auto result = block_template();
+      ASSERT_EQ(result.tx_hashes.size(), 2);
+      EXPECT_EQ(std::count(result.tx_hashes.begin(), result.tx_hashes.end(), other), 1);
+      EXPECT_EQ(std::count(result.tx_hashes.begin(), result.tx_hashes.end(), a) +
+                std::count(result.tx_hashes.begin(), result.tx_hashes.end(), b), 1);
+      // The loser stays in the pool for a later block.
       EXPECT_EQ(pool.get_transactions_count(), 3);
       clear();
     }

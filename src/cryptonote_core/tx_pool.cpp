@@ -2160,10 +2160,11 @@ end:
     size_t const max_total_weight = 2 * median_weight - COINBASE_BLOB_RESERVED_SIZE;
     std::unordered_set<crypto::key_image> k_images;
 
-    // Track BNS buys because we can't put more than one for the same BNS name into the same block
-    // (otherwise the *block* will fail but validation won't, because validation here won't see the
-    // earlier tx has having taken effect, but the block addition will).
-    std::unordered_set<crypto::hash> bns_buys;
+    // Track BNS names because we can't put more than one BNS tx for the same name into the same
+    // block (otherwise the *block* will fail but validation won't, because validation here won't
+    // see the earlier tx as having taken effect, but the block addition will). This covers every
+    // BNS type, not just buys: two updates of one name conflict the same way.
+    std::unordered_set<crypto::hash> bns_names;
     // Same problem, same fix, for token descriptor operations: at most one
     // register/mint/update/burn op per token_id can go into a single block,
     // because Blockchain::handle_block_to_main_chain applies them cumulatively
@@ -2191,7 +2192,7 @@ end:
         continue;
       }
       LOG_PRINT_L2("Considering " << sorted_it.second << ", weight " << meta.weight << ", current block weight " << total_weight << "/" << max_total_weight << ", current reward " << print_money(best_reward));
-      std::optional<crypto::hash> pending_bns_buy;
+      std::optional<crypto::hash> pending_bns_name;
       std::vector<crypto::token_id> pending_token_ids;
 
       // Can not exceed maximum block weight
@@ -2255,22 +2256,21 @@ end:
         continue;
       }
       if (tx.type == txtype::beldex_name_system) {
-        // TX validation above has checked that this isn't an BNS buy for a name that is already
-        // registered, but it can't check that we don't create such a conflict from trying to
-        // put two conflicting registrations in the same block: when actually processing such a
-        // block the second one *would* be invalid because processing the first one created it.
+        // TX validation above has checked each BNS tx against the committed name state, but it
+        // can't check that we don't create a conflict by putting two BNS txs for the same name
+        // in the same block: when actually processing such a block the second one *would* be
+        // invalid (a second buy, or an update whose prev_txid the first already replaced).
         //
-        // We only filter buys based on name_hash here which means technically we might
-        // over-filter (e.g. if there is both a bchat + wallet BNS) but that's not a big deal
-        // (one of the two will just get delayed for a block), and perfectly figuring out
-        // whether two might conflict is complicated enough that it's not worth doing here.
+        // We filter on name_hash only, which means technically we might over-filter (e.g. if
+        // there is both a bchat + wallet BNS) but that's not a big deal (one of the two will
+        // just get delayed for a block).
         cryptonote::tx_extra_beldex_name_system bns;
-        if (cryptonote::get_field_from_tx_extra(tx.extra, bns, version) && bns.is_buying()) {
-          if (bns_buys.count(bns.name_hash)) {
-            LOG_PRINT_L2("  conflicting BNS buy in mempool");
+        if (cryptonote::get_field_from_tx_extra(tx.extra, bns, version)) {
+          if (bns_names.count(bns.name_hash)) {
+            LOG_PRINT_L2("  conflicting BNS tx for the same name in mempool");
             continue;
           }
-          pending_bns_buy = bns.name_hash;
+          pending_bns_name = bns.name_hash;
         }
       }
       const bool is_token_registration =
@@ -2356,8 +2356,8 @@ end:
       total_weight += meta.weight;
       raw_fee      += tx_fee;
       registration_governance_fee = candidate_registration_governance_fee;
-      if (pending_bns_buy)
-        bns_buys.insert(*pending_bns_buy);
+      if (pending_bns_name)
+        bns_names.insert(*pending_bns_name);
       for (const auto &tid : pending_token_ids)
         token_ops_this_block.insert(tid);
       net_fee       = next_reward_parts.miner_fee;
