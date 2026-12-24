@@ -11033,6 +11033,21 @@ bool wallet2::tx_add_fake_output(std::vector<std::vector<tools::wallet2::get_out
     return false;
   auto item = std::make_tuple(global_index, output_public_key, mask, blinded_token_id);
   CHECK_AND_ASSERT_MES(!outs.empty(), false, "internal error: outs is empty");
+  // HF22: a ring holds outputs of one kind only; consensus rejects a token
+  // member in a native ring and a native member in a token ring. The decoy
+  // indices are requested per kind, so an honest daemon never returns a
+  // mismatch, but a lying daemon or a ring saved before the per-kind picker
+  // existed can. The real output is always the ring's first entry.
+  CHECK_AND_ASSERT_MES(!outs.back().empty(), false, "internal error: ring has no real output");
+  const bool real_is_token = std::get<3>(outs.back().front()) != crypto::null_tid;
+  const bool decoy_is_token = blinded_token_id != crypto::null_tid;
+  if (decoy_is_token != real_is_token)
+  {
+    MWARNING("Output " << output_public_key << " at index " << global_index << " is a "
+        << (decoy_is_token ? "token" : "native") << " output; not a valid decoy for a "
+        << (real_is_token ? "token" : "native") << " input");
+    return false;
+  }
   if (std::find(outs.back().begin(), outs.back().end(), item) != outs.back().end()) // don't add duplicates
     return false;
   // check the keys are valid
