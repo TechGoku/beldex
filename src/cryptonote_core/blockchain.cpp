@@ -5566,7 +5566,24 @@ bool Blockchain::add_new_block(const block& bl, block_verification_context& bvc,
     }
 
 
-    if (checkpoint)
+  // A checkpoint supplied with a block comes from a peer. Only a master node
+  // checkpoint has its signatures verified (verify_checkpoint accepts any other
+  // type unsigned), and an honest peer only ever sends the checkpoint for the
+  // served block's own height. Anything else is ignored; the node loads its own
+  // hardcoded checkpoints.
+  if (checkpoint)
+  {
+    const uint64_t block_height = get_block_height(bl);
+    if (checkpoint->type != checkpoint_type::master_node || checkpoint->height != block_height)
+    {
+      MWARNING("Ignoring checkpoint supplied with block " << id << " at height " << block_height
+          << ": type " << checkpoint_t::type_to_string(checkpoint->type) << ", height " << checkpoint->height
+          << "; only a master node checkpoint for the block's own height is accepted from a peer");
+      checkpoint = nullptr;
+    }
+  }
+
+  if (checkpoint)
   {
     checkpoint_t existing_checkpoint;
     uint64_t block_height = get_block_height(bl);
