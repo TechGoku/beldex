@@ -67,6 +67,7 @@ add_executable(unit_tests
   master_node_timestamp_reply.cpp
   wallet_api_bns.cpp
   master_node_dereg_credit.cpp
+  tx_pool_stats.cpp
   coinbase_zero_payouts.cpp
   net.cpp
   node_server.cpp

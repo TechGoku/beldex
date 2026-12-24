@@ -415,6 +415,22 @@ namespace cryptonote
      */
     void get_transaction_hashes(std::vector<crypto::hash>& txs, bool include_unrelayed_txes = true, bool include_only_flashed = false) const;
 
+    /**
+     * @brief histogram bin for a pool transaction in get_transaction_stats()
+     *
+     * Ages run from 0 to delta seconds and are spread over `factor` bins. A tx received in the
+     * current second has age 0 and goes in bin 0 (the plain formula would subtract 1 from 0 and
+     * wrap). The result is never past the last of `bins` bins.
+     *
+     * @param age seconds since the tx was received
+     * @param factor number of bins the ages are spread across
+     * @param delta age range covered by those bins, in seconds; must be nonzero
+     * @param bins number of bins in the histogram; must be nonzero
+     *
+     * @return the bin index, less than `bins`
+     */
+    static size_t histogram_bin(uint64_t age, uint64_t factor, uint64_t delta, size_t bins);
+
     /// Return type of get_transaction_stats()
     struct tx_stats
     {

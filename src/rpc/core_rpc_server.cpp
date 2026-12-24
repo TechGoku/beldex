@@ -1531,7 +1531,10 @@ namespace cryptonote::rpc {
     if (txpool.histo_98pc)
       pool_stats["histo_98pc"] = txpool.histo_98pc;
     else
-      pool_stats["histo_max"] = std::time(nullptr) - txpool.oldest;
+    {
+      const uint64_t now = std::time(nullptr);
+      pool_stats["histo_max"] = now > txpool.oldest ? now - txpool.oldest : 0;
+    }
 
     stats.response["pool_stats"] = std::move(pool_stats);
     stats.response["status"] = STATUS_OK;

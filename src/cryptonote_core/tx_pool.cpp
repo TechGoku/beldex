@@ -1521,6 +1521,12 @@ namespace cryptonote
     LOG_PRINT_L2("get_transaction_hashes end");
   }
   //------------------------------------------------------------------
+  size_t tx_memory_pool::histogram_bin(uint64_t age, uint64_t factor, uint64_t delta, size_t bins)
+  {
+    size_t i = age == 0 ? 0 : (age * factor - 1) / delta;
+    return std::min<size_t>(i, bins - 1);
+  }
+  //------------------------------------------------------------------
   tx_memory_pool::tx_stats tx_memory_pool::get_transaction_stats(bool include_unrelayed_txes) const
   {
     auto locks = tools::unique_locks(m_transactions_lock, m_blockchain);
@@ -1589,14 +1595,14 @@ namespace cryptonote
         stats.histo_98pc = 0;
         it = agebytes.end();
         factor = 10;
-        delta = now - stats.oldest;
+        delta = now > stats.oldest ? now - stats.oldest : 0;
       }
       if (!delta)
         delta = 1;
       auto i2 = agebytes.begin();
       for (; i2 != it; i2++)
       {
-        size_t i = (i2->first * factor - 1) / delta;
+        size_t i = histogram_bin(i2->first, factor, delta, stats.histo.size());
         stats.histo[i].first += i2->second.first;
         stats.histo[i].second += i2->second.second;
       }
