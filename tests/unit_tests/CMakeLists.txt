@@ -68,6 +68,7 @@ add_executable(unit_tests
   wallet_api_bns.cpp
   master_node_dereg_credit.cpp
   tx_pool_stats.cpp
+  rpc_json_limits.cpp
   coinbase_zero_payouts.cpp
   net.cpp
   node_server.cpp

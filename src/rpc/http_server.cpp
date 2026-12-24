@@ -488,12 +488,21 @@ namespace cryptonote::rpc {
     MTRACE("Received " << req.getMethod() << " " << req.getUrl() << " request from " << request.context.remote);
 
     res.onAborted([data] { data->aborted = true; });
-    res.onData([data=std::move(data)](std::string_view d, bool done) mutable {
+    res.onData([data=std::move(data), too_big=false](std::string_view d, bool done) mutable {
+      if (too_big)
+        return;
       if (!d.empty()) {
-        if (std::holds_alternative<std::monostate>(data->request.body))
-          data->request.body = std::string{d};
+        auto* sofar = std::get_if<std::string>(&data->request.body);
+        if ((sofar ? sofar->size() : 0) + d.size() > RPC_MAX_REQUEST_BODY) {
+          MINFO("Refusing HTTP request for " << data->uri << " from " << data->request.context.remote << ": body over " << RPC_MAX_REQUEST_BODY << " bytes");
+          too_big = true;
+          data->request.body = std::monostate{};
+          return data->error_response(data->res, http_server::HTTP_PAYLOAD_TOO_LARGE, std::nullopt, true);
+        }
+        if (sofar)
+          *sofar += d;
         else
-            var::get<std::string>(data->request.body) += d;
+          data->request.body = std::string{d};
       }
       if (!done)
         return;
@@ -517,7 +526,15 @@ namespace cryptonote::rpc {
     handle_cors(req, data->extra_headers);
 
     res.onAborted([data] { data->aborted = true; });
-    res.onData([buffer=""s, data, restricted=m_restricted](std::string_view d, bool done) mutable {
+    res.onData([buffer=""s, data, restricted=m_restricted, too_big=false](std::string_view d, bool done) mutable {
+      if (too_big)
+        return;
+      if (buffer.size() + d.size() > RPC_MAX_REQUEST_BODY) {
+        MINFO("Refusing JSON RPC request from " << data->request.context.remote << ": body over " << RPC_MAX_REQUEST_BODY << " bytes");
+        too_big = true;
+        std::string{}.swap(buffer);
+        return data->error_response(data->res, http_server::HTTP_PAYLOAD_TOO_LARGE, std::nullopt, true);
+      }
       if (!done) {
         buffer += d;
         return;
@@ -531,7 +548,10 @@ namespace cryptonote::rpc {
 
       nlohmann::json jsonrpc;
       try {
-        jsonrpc = nlohmann::json::parse(body);
+        jsonrpc = parse_json_request(body);
+      } catch (const json_too_deep& e) {
+        MINFO("Invalid JSON RPC request from " << data->request.context.remote << ": " << e.what());
+        return data->jsonrpc_error_response(data->res, -32700, "Parse error", nullptr);
       } catch (const std::exception& e) {
         return data->jsonrpc_error_response(data->res, -32700, "Parse error", nullptr);
       }
@@ -539,8 +559,13 @@ namespace cryptonote::rpc {
       if (!jsonrpc.is_object())
         return data->jsonrpc_error_response(data->res, -32600, "Invalid Request", nullptr);
 
-      if (auto it = jsonrpc.find("id"); it != jsonrpc.end())
+      if (auto it = jsonrpc.find("id"); it != jsonrpc.end()) {
+        if (!valid_jsonrpc_id(*it)) {
+          MINFO("Invalid JSON RPC request from " << data->request.context.remote << ": 'id' is not null, a number or a string");
+          return data->jsonrpc_error_response(data->res, -32600, "Invalid Request", nullptr);
+        }
         data->jsonrpc_id = std::move(*it);
+      }
 
       const std::string* method;
       try {
@@ -567,7 +592,7 @@ namespace cryptonote::rpc {
       MDEBUG("Incoming JSON RPC request for " << *method << " from " << data->request.context.remote);
 
       if (auto it = jsonrpc.find("params"); it != jsonrpc.end())
-        data->request.body = *it;
+        data->request.body = std::move(*it);
 
       auto& omq = data->core_rpc.get_core().get_omq();
       std::string cat{data->call->is_public ? "rpc" : "admin"};

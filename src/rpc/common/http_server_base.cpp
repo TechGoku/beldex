@@ -64,15 +64,18 @@ namespace cryptonote::rpc {
   void http_server_base::error_response(
       HttpResponse& res,
       http_response_code code,
-      std::optional<std::string_view> body) const {
+      std::optional<std::string_view> body,
+      bool close_connection) const {
     res.writeStatus(std::to_string(code.first) + " " + std::string{code.second});
     res.writeHeader("Server", m_server_header);
     res.writeHeader("Content-Type", "text/plain");
     if (m_closing) res.writeHeader("Connection", "close");
+    // end(..., true) adds its own "Connection: close"; when m_closing we already wrote it and close below.
+    const bool close_after_end = close_connection && !m_closing;
     if (body)
-      res.end(*body);
+      res.end(*body, close_after_end);
     else
-      res.end(std::string{code.second} + "\n");
+      res.end(std::string{code.second} + "\n", close_after_end);
     if (m_closing) res.close();
   }
 

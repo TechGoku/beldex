@@ -29,11 +29,13 @@ namespace cryptonote::rpc {
     bool check_auth(HttpRequest& req, HttpResponse& res);
 
     // Sends an error response and finalizes the response.  If body is empty, uses the default error
-    // response text.
+    // response text.  With close_connection the connection is closed once the response is sent
+    // (e.g. when refusing a request whose body is still arriving).
     void error_response(
         HttpResponse& res,
         http_response_code code,
-        std::optional<std::string_view> body = std::nullopt) const;
+        std::optional<std::string_view> body = std::nullopt,
+        bool close_connection = false) const;
 
     // Similar to the above, but for JSON RPC requests: we send "200 OK" at the HTTP layer; the
     // error code and message gets encoded in JSON inside the response body.
@@ -60,6 +62,7 @@ namespace cryptonote::rpc {
       HTTP_BAD_REQUEST{400, "Bad Request"sv},
       HTTP_FORBIDDEN{403, "Forbidden"sv},
       HTTP_NOT_FOUND{404, "Not Found"sv},
+      HTTP_PAYLOAD_TOO_LARGE{413, "Payload Too Large"sv},
       HTTP_ERROR{500, "Internal Server Error"sv},
       HTTP_SERVICE_UNAVAILABLE{503, "Service Unavailable"sv};
 

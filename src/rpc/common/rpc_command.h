@@ -12,6 +12,34 @@ using beldex::json_to_bt;
 
 using rpc_input = std::variant<std::monostate, nlohmann::json, oxenc::bt_dict_consumer>;
 
+/// Most nested objects/arrays accepted in a JSON request. Real requests nest a few levels; a
+/// parsed value is later copied and dumped by recursive code, so unbounded nesting from a client
+/// could exhaust the thread stack.
+inline constexpr int RPC_MAX_JSON_DEPTH = 64;
+
+/// Largest HTTP request body accepted, in bytes. The largest real requests (a raw transaction as
+/// hex, thousands of tx hashes) are a few MB at most.
+inline constexpr size_t RPC_MAX_REQUEST_BODY = 10 * 1024 * 1024;
+
+/// Thrown by parse_json_request for a request nested deeper than RPC_MAX_JSON_DEPTH.
+struct json_too_deep : std::runtime_error { using std::runtime_error::runtime_error; };
+
+/// Parses a JSON request from a client, refusing nesting deeper than `max_depth` objects/arrays
+/// before anything is built from it. Throws json::parse_error for invalid JSON and json_too_deep
+/// for too much nesting.
+inline json parse_json_request(std::string_view body, int max_depth = RPC_MAX_JSON_DEPTH) {
+  return json::parse(body, [max_depth](int depth, json::parse_event_t event, json&) {
+    if ((event == json::parse_event_t::object_start || event == json::parse_event_t::array_start) && depth >= max_depth)
+      throw json_too_deep{"JSON request nested deeper than " + std::to_string(max_depth) + " levels"};
+    return true;
+  });
+}
+
+/// True if `id` is a valid JSON-RPC 2.0 request id: null, a number or a string.
+inline bool valid_jsonrpc_id(const json& id) {
+  return id.is_null() || id.is_number() || id.is_string();
+}
+
 /// Exception when trying to invoke an RPC command that indicate a parameter parse failure (will
 /// give an invalid params error for JSON-RPC, for example).
 struct parse_error : std::runtime_error { using std::runtime_error::runtime_error; };
@@ -100,7 +128,7 @@ auto make_invoke() {
           parse_request(rpc, oxenc::bt_dict_consumer{*body});
         }
         else
-          parse_request(rpc, json::parse(*body));
+          parse_request(rpc, parse_json_request(*body));
       } else if (auto* j = std::get_if<json>(&request.body)) {
         parse_request(rpc, std::move(*j));
       } else {
