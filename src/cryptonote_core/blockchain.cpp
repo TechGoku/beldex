@@ -4286,7 +4286,7 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
       }
 
       master_nodes::master_node_info const &master_node_info = *master_node_array[0].info;
-      if (!master_node_info.can_transition_to_state(hf_version, state_change.block_height, state_change.state))
+      if (!master_node_info.can_transition_to_state(hf_version, state_change.block_height, state_change.state, get_current_blockchain_height()))
       {
         MERROR_VER("State change trying to vote Master Node into the same state it already is in, (aka double spend)");
         tvc.m_double_spend = true;

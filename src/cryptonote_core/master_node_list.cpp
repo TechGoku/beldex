@@ -3913,8 +3913,61 @@ namespace master_nodes
     return true;
   }
 
-  bool master_node_info::can_transition_to_state(hf hf_version, uint64_t height, new_state proposed_state) const
+  int64_t master_node_info::decommission_credit(uint64_t height) const
   {
+    // If currently decommissioned, we need to know how long it was up before being decommissioned;
+    // otherwise we need to know how long since it last become active until now (or 0 if not staked
+    // yet).
+    int64_t blocks_up;
+    if (!is_fully_funded())
+      blocks_up = 0;
+    else if (is_decommissioned()) // the negative of active_since_height tells us when the period leading up to the current decommission started
+      blocks_up = int64_t(last_decommission_height) - (-active_since_height);
+    else
+      blocks_up = int64_t(height) - int64_t(active_since_height);
+
+    // Credit at last commission plus any credit earned from being up for `blocks_up` blocks since
+    int64_t credit = recommission_credit;
+    if (blocks_up > 0)
+      credit += blocks_up * DECOMMISSION_CREDIT_PER_DAY / cryptonote::BLOCKS_PER_DAY;
+
+    if (credit > DECOMMISSION_MAX_CREDIT)
+      credit = DECOMMISSION_MAX_CREDIT; // Cap the available decommission credit blocks if above the max
+
+    // If currently decommissioned, remove any used credits used for the current downtime
+    if (is_decommissioned())
+      credit -= int64_t(height) - int64_t(last_decommission_height);
+
+    return credit;
+  }
+
+  bool master_node_info::can_transition_to_state(hf hf_version, uint64_t height, new_state proposed_state, uint64_t current_height) const
+  {
+    // Honest obligation voters only vote on a height at least a reorg safety buffer behind the tip,
+    // and only vote to deregister a node that has run out of decommission credit (an active node
+    // with less than DECOMMISSION_MINIMUM, or a decommissioned node below zero). The chain used to
+    // check neither, so 7 colluding quorum members could deregister a healthy node. Each credit is
+    // taken at the height where it is the most favourable to an honest vote: an active node's credit
+    // only grows, so it is read at the vote height; a decommissioned node's only shrinks, so it is
+    // read at the inclusion height. An honest vote therefore always passes.
+    if (hf_version >= cryptonote::feature::DEREGISTER_NEEDS_NO_CREDIT) {
+      if (height + REORG_SAFETY_BUFFER_BLOCKS_POST_HF12 >= current_height) {
+        MDEBUG("MN state change invalid: vote height " << height << " is within the reorg safety buffer of " << current_height);
+        return false;
+      }
+      if (proposed_state == new_state::deregister) {
+        if (is_decommissioned()) {
+          if (int64_t credit = decommission_credit(current_height); credit >= 0) {
+            MDEBUG("MN deregister invalid: decommissioned node still has " << credit << " blocks of credit");
+            return false;
+          }
+        } else if (int64_t credit = decommission_credit(height); credit >= DECOMMISSION_MINIMUM) {
+          MDEBUG("MN deregister invalid: active node has " << credit << " blocks of credit (decommission needed first)");
+          return false;
+        }
+      }
+    }
+
     if (hf_version >= hf::hf15_flash) {
       if (!can_be_voted_on(height)) {
         MDEBUG("MN state transition invalid: " << height << " is not a valid vote height");

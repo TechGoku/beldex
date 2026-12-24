@@ -288,7 +288,12 @@ namespace master_nodes
     bool is_decommissioned() const { return active_since_height < 0; }
     bool is_active() const { return is_fully_funded() && !is_decommissioned(); }
 
-    bool can_transition_to_state(cryptonote::hf hf_version, uint64_t block_height, new_state proposed_state) const;
+    /// `current_height` is the height of the block the state change would go into (or the next
+    /// block, for pool and vote checks).
+    bool can_transition_to_state(cryptonote::hf hf_version, uint64_t block_height, new_state proposed_state, uint64_t current_height) const;
+    /// Decommission credit (in blocks) this node has at `height`: what honest obligation voters use
+    /// to choose between decommission and deregister. Depends only on stored node state.
+    int64_t decommission_credit(uint64_t height) const;
     bool can_be_voted_on        (uint64_t block_height) const;
     size_t total_num_locked_contributions() const;
 

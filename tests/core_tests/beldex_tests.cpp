@@ -818,6 +818,138 @@ bool beldex_core_test_deregister_preferred::generate(std::vector<test_event_entr
 // Test if a person registers onto the network and they get included in the nodes to test (i.e. heights 0, 5, 10). If
 // they get dereigstered in the nodes to test, height 5, and rejoin the network before height 10 (and are in the nodes
 // to test), they don't get deregistered.
+// A deregister state change needs 7 of 10 obligation-quorum signatures. Honest voters only vote to
+// deregister a node that has run out of decommission credit, and only a reorg safety buffer behind
+// the tip; from HF22 the chain enforces both. Before HF22 a healthy node can still be deregistered
+// (the gap); from HF22 that is refused, a node must be decommissioned first, and a deregister of a
+// node whose credit has run out is accepted once the vote is outside the buffer.
+bool beldex_core_test_deregister_needs_no_credit::generate(std::vector<test_event_entry> &events)
+{
+  using cryptonote::hf;
+  using master_nodes::new_state;
+  constexpr uint64_t HF22_HEIGHT = 450;
+  constexpr uint64_t BUFFER = master_nodes::REORG_SAFETY_BUFFER_BLOCKS_POST_HF12;
+  // Genesis is a v1 block, so v7 starts at height 1; the node under test reads the same table.
+  std::vector<cryptonote::hard_fork> hard_forks{
+      {hf::hf7, 0, 1}, {hf::hf15_flash, 0, 2}, {hf::hf21_bulletproof_plus, 0, 62}, {hf::hf22_privacy_tokens, 0, HF22_HEIGHT}};
+  cryptonote::fakechain_hardforks = hard_forks;
+  beldex_chain_generator gen(events, hard_forks);
+  gen.add_blocks_until_version(hf::hf21_bulletproof_plus);
+  gen.add_n_blocks(40);
+  gen.add_mined_money_unlock_blocks();
+  // Fund one operator account per node (one output each), then register them all in one block; a
+  // registration tx then never needs another registration's change.
+  constexpr size_t N_MN = master_nodes::STATE_CHANGE_QUORUM_SIZE * 2 + 1;
+  const uint64_t req = master_nodes::get_staking_requirement(gen.height() + 1);
+  cryptonote::account_base staker = gen.add_account();
+  gen.create_and_add_next_block({gen.create_and_add_tx(gen.first_miner(), staker.get_keys().m_account_address,
+                                                       N_MN * (req + MK_COINS(60)) + MK_COINS(200))});
+  gen.create_and_add_next_block();
+  std::vector<cryptonote::account_base> operators;
+  for (size_t i = 0; i < N_MN; ++i)
+  {
+    operators.push_back(gen.add_account());
+    gen.create_and_add_next_block({gen.create_and_add_tx(staker, operators.back().get_keys().m_account_address, req + MK_COINS(10))});
+    gen.create_and_add_next_block();
+  }
+  {
+    std::vector<cryptonote::transaction> reg;
+    for (const auto &op : operators) reg.push_back(gen.create_and_add_registration_tx(op));
+    gen.create_and_add_next_block(reg);
+  }
+  gen.add_n_blocks(BUFFER + 2);
+
+  auto workers_at = [&](uint64_t h) {
+    auto q = gen.quorum(h).obligations;
+    return q ? q->workers : std::vector<crypto::public_key>{};
+  };
+  auto is_worker = [&](uint64_t h, crypto::public_key const &who) {
+    auto w = workers_at(h);
+    return std::find(w.begin(), w.end(), who) != w.end();
+  };
+  auto info_of = [&](crypto::public_key const &who) {
+    return gen.top().master_node_state.master_nodes_infos.at(who);
+  };
+
+  // ── Before HF22: a healthy node can be deregistered (the gap) ──────────────────────────────────
+  const uint64_t pre_vote = gen.height();
+  const crypto::public_key pre_target = workers_at(pre_vote).at(0);
+  {
+    auto tx = gen.create_and_add_state_change_tx(new_state::deregister, pre_target, 0, 0, pre_vote);
+    gen.create_and_add_next_block({tx});
+  }
+
+  // ── From HF22 ──────────────────────────────────────────────────────────────────────────────────
+  gen.add_blocks_until_version(hf::hf22_privacy_tokens);
+  gen.add_n_blocks(BUFFER + 2);
+
+  // A healthy node (full credit) cannot be deregistered, from the pool or inside a block.
+  uint64_t vote = gen.height() + 1 - BUFFER - 1;
+  const crypto::public_key healthy = workers_at(vote).at(0);
+  if (info_of(healthy)->decommission_credit(vote) < master_nodes::DECOMMISSION_MINIMUM)
+  {
+    MERROR("test setup: the chosen healthy node does not have full credit");
+    return false;
+  }
+  {
+    auto tx = gen.create_state_change_tx(new_state::deregister, healthy, 0, 0, vote);
+    gen.add_tx(tx, false /*can_be_added_to_blockchain*/, "From HF22 a 7-of-10 deregister of a healthy node is refused by the pool");
+    gen.add_tx(tx, true /*can_be_added_to_blockchain*/, "", true /*kept_by_block*/);
+    gen.create_and_add_next_block({tx}, nullptr, false, "From HF22 a block with a 7-of-10 deregister of a healthy node is rejected");
+  }
+
+  // Decommission another node (allowed), then let its credit run out.
+  vote = gen.height() + 1 - BUFFER - 1;
+  crypto::public_key victim{};
+  for (auto const &w : workers_at(vote))
+    if (w != healthy) { victim = w; break; }
+  {
+    auto tx = gen.create_and_add_state_change_tx(new_state::decommission, victim, 0, 0, vote);
+    gen.create_and_add_next_block({tx});
+  }
+  for (int i = 0; i < 200 && info_of(victim)->decommission_credit(gen.height() + 1) >= 0; ++i)
+    gen.add_n_blocks(10);
+  if (info_of(victim)->decommission_credit(gen.height() + 1) >= 0)
+  {
+    MERROR("test setup: the decommissioned node never ran out of credit");
+    return false;
+  }
+
+  // Inside the reorg safety buffer: refused (if the node is tested at such a height).
+  const uint64_t inclusion = gen.height() + 1;
+  for (uint64_t h = inclusion - 1; h >= inclusion - BUFFER; --h)
+    if (is_worker(h, victim))
+    {
+      auto tx = gen.create_state_change_tx(new_state::deregister, victim, 0, 0, h);
+      gen.add_tx(tx, false /*can_be_added_to_blockchain*/, "From HF22 a deregister voted inside the reorg safety buffer is refused");
+      break;
+    }
+
+  // Outside the buffer, credit exhausted: accepted.
+  const uint64_t decomm_height = info_of(victim)->last_decommission_height;
+  uint64_t ok_vote = 0;
+  for (uint64_t h = inclusion - BUFFER - 1; h > decomm_height && h + 60 > inclusion; --h)
+    if (is_worker(h, victim)) { ok_vote = h; break; }
+  if (!ok_vote)
+  {
+    MERROR("test setup: the decommissioned node is not tested at any usable height");
+    return false;
+  }
+  {
+    auto tx = gen.create_and_add_state_change_tx(new_state::deregister, victim, 0, 0, ok_vote);
+    gen.create_and_add_next_block({tx});
+  }
+
+  beldex_register_callback(events, "check_deregistrations", [=](cryptonote::core &c, size_t) {
+    DEFINE_TESTS_ERROR_CONTEXT("check_deregistrations");
+    CHECK_TEST_CONDITION(c.get_master_node_list_state({pre_target}).empty()); // HF21: deregistered
+    CHECK_TEST_CONDITION(!c.get_master_node_list_state({healthy}).empty());   // HF22: still registered
+    CHECK_TEST_CONDITION(c.get_master_node_list_state({victim}).empty());     // HF22: credit ran out
+    return true;
+  });
+  return true;
+}
+
 bool beldex_core_test_deregister_safety_buffer::generate(std::vector<test_event_entry> &events)
 {
   std::vector<cryptonote::hard_fork> hard_forks = beldex_generate_hard_fork_table(cryptonote::hf::hf9_master_nodes);

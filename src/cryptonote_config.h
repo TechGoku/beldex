@@ -286,6 +286,9 @@ namespace feature {
   constexpr auto NO_ZERO_MN_COINBASE_PAYOUTS  = hf::hf22_privacy_tokens;
   // The burn a tx declares in tx_extra must not exceed its fee (txnFee), whatever the tx type.
   constexpr auto BURN_WITHIN_FEE              = hf::hf22_privacy_tokens;
+  // A deregister state change must respect the rules honest voters follow: the node has run out of
+  // decommission credit, and the vote is at least a reorg safety buffer old.
+  constexpr auto DEREGISTER_NEEDS_NO_CREDIT   = hf::hf22_privacy_tokens;
 }
 
 enum network_type : uint8_t

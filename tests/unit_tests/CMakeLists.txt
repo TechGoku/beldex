@@ -66,6 +66,7 @@ add_executable(unit_tests
   levin_message_limits.cpp
   master_node_timestamp_reply.cpp
   wallet_api_bns.cpp
+  master_node_dereg_credit.cpp
   coinbase_zero_payouts.cpp
   net.cpp
   node_server.cpp

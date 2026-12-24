@@ -106,6 +106,7 @@ int main(int argc, char* argv[])
     GENERATE_AND_PLAY(beldex_core_governance_batched_reward);
     GENERATE_AND_PLAY(beldex_core_test_deregister_preferred);
     GENERATE_AND_PLAY(beldex_core_test_deregister_safety_buffer);
+    GENERATE_AND_PLAY(beldex_core_test_deregister_needs_no_credit);
     GENERATE_AND_PLAY(beldex_core_test_deregister_too_old);
     GENERATE_AND_PLAY(beldex_core_test_deregister_zero_fee);
     GENERATE_AND_PLAY(beldex_core_test_deregister_on_split);

@@ -628,7 +628,8 @@ namespace master_nodes
       auto master_node_infos = core.get_master_node_list_state({master_node_pubkey});
 
       if (master_node_infos.empty() ||
-          !master_node_infos[0].info->can_transition_to_state(net, vote.block_height, vote.state_change.state)
+          !master_node_infos[0].info->can_transition_to_state(net, vote.block_height, vote.state_change.state,
+              std::max(core.get_current_blockchain_height(), core.get_target_blockchain_height()))
           ){
         // NOTE: Vote is valid but is invalidated because we cannot apply the change to a master node or it is not on the network anymore
         //       So don't bother generating a state change tx.
@@ -810,32 +811,8 @@ namespace master_nodes
   // accumulated blocks.
   int64_t quorum_cop::calculate_decommission_credit(const master_node_info &info, uint64_t current_height, hf hf_version)
   {
-    // If currently decommissioned, we need to know how long it was up before being decommissioned;
-    // otherwise we need to know how long since it last become active until now (or 0 if not staked
-    // yet).
-    int64_t blocks_up;
-    if (!info.is_fully_funded())
-      blocks_up = 0;
-    else if (info.is_decommissioned()) // decommissioned; the negative of active_since_height tells us when the period leading up to the current decommission started
-      blocks_up = int64_t(info.last_decommission_height) - (-info.active_since_height);
-    else
-      blocks_up = int64_t(current_height) - int64_t(info.active_since_height);
-
-    // Now we calculate the credit at last commission plus any credit earned from being up for `blocks_up` blocks since
-    int64_t credit = info.recommission_credit;
-
-    if (blocks_up > 0) {
-      credit += blocks_up * DECOMMISSION_CREDIT_PER_DAY / cryptonote::BLOCKS_PER_DAY;
-    }
-
-    if (credit > DECOMMISSION_MAX_CREDIT)
-      credit = DECOMMISSION_MAX_CREDIT; // Cap the available decommission credit blocks if above the max
-
-    // If currently decommissioned, remove any used credits used for the current downtime
-    if (info.is_decommissioned())
-      credit -= int64_t(current_height) - int64_t(info.last_decommission_height);
-
-    return credit;
+    // One definition shared with consensus (master_node_info::can_transition_to_state).
+    return info.decommission_credit(current_height);
   }
 
   uint64_t quorum_checksum(const std::vector<crypto::public_key> &pubkeys, size_t offset) {

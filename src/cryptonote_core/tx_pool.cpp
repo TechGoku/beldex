@@ -1721,7 +1721,8 @@ namespace cryptonote
 
           std::vector<master_nodes::master_node_pubkey_info> master_node_array = master_node_list.get_master_node_list_state({master_node_pubkey});
           if (master_node_array.empty() ||
-              !master_node_array[0].info->can_transition_to_state(blk.major_version, state_change.block_height, state_change.state))
+              !master_node_array[0].info->can_transition_to_state(blk.major_version, state_change.block_height, state_change.state,
+                  cryptonote::get_block_height(blk) + 1))
           {
             transaction tx;
             cryptonote::blobdata blob;
