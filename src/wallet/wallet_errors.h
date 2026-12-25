@@ -442,6 +442,18 @@ namespace tools
       std::string to_string() const { return refresh_error::to_string(); }
     };
     //----------------------------------------------------------------------------------------------------
+    // The daemon returned blocks that do not form a chain with each other or with the blocks the
+    // wallet already holds (a block whose parent is not the block before it).
+    struct block_linkage_error : public refresh_error
+    {
+      explicit block_linkage_error(std::string&& loc, const std::string& message)
+        : refresh_error(std::move(loc), message)
+      {
+      }
+
+      std::string to_string() const { return refresh_error::to_string(); }
+    };
+    //----------------------------------------------------------------------------------------------------
     struct signature_check_failed : public wallet_logic_error
     {
       explicit signature_check_failed(std::string&& loc, const std::string& message)

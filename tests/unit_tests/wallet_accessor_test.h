@@ -8,6 +8,7 @@
 #pragma once
 
 #include "wallet/wallet2.h"
+#include "cryptonote_basic/cryptonote_format_utils.h"
 
 class wallet_accessor_test
 {
@@ -28,5 +29,25 @@ public:
       const crypto::token_id& blinded_token_id)
   {
     return w.tx_add_fake_output(outs, global_index, key, mask, real_index, unlocked, blinded_token_id);
+  }
+
+  using parsed_block = tools::wallet2::parsed_block;
+
+  static tools::hashchain& chain(tools::wallet2& w) { return w.m_blockchain; }
+  static void sync_cached_height(tools::wallet2& w) { w.m_cached_height = w.m_blockchain.size(); }
+  static size_t transfer_count(const tools::wallet2& w) { return w.m_transfers.size(); }
+  static size_t payment_count(const tools::wallet2& w) { return w.m_payments.size(); }
+
+  static uint64_t process_blocks(tools::wallet2& w, uint64_t start_height,
+      const std::vector<cryptonote::block_complete_entry>& blocks, const std::vector<parsed_block>& parsed)
+  {
+    uint64_t added = 0;
+    w.process_parsed_blocks(start_height, blocks, parsed, added);
+    return added;
+  }
+
+  static void new_blockchain_entry(tools::wallet2& w, const cryptonote::block_complete_entry& bche, const parsed_block& pb, uint64_t height)
+  {
+    w.process_new_blockchain_entry(pb.block, bche, pb, pb.hash, height, {}, 0);
   }
 };

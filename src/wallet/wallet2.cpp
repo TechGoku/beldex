@@ -3500,6 +3500,9 @@ bool wallet2::should_skip_block(const cryptonote::block &b, uint64_t height) con
 //----------------------------------------------------------------------------------------------------
 void wallet2::process_new_blockchain_entry(const cryptonote::block& b, const cryptonote::block_complete_entry& bche, const parsed_block &parsed_block, const crypto::hash& bl_id, uint64_t height, const std::vector<tx_cache_data> &tx_cache_data, size_t tx_cache_data_offset, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache)
 {
+  THROW_WALLET_EXCEPTION_IF(height != m_blockchain.size(), error::wallet_internal_error,
+      "block " + tools::type_to_hex(bl_id) + " given for height " + std::to_string(height) +
+      ", but the next height is " + std::to_string(m_blockchain.size()));
   THROW_WALLET_EXCEPTION_IF(bche.txs.size() + 1 != parsed_block.o_indices["indices"].size(), error::wallet_internal_error,
       "block transactions=" + std::to_string(bche.txs.size()) +
       " not match with daemon response size=" + std::to_string(parsed_block.o_indices["indices"].size()));
@@ -3629,6 +3632,35 @@ void wallet2::process_parsed_blocks(uint64_t start_height, const std::vector<cry
 
   THROW_WALLET_EXCEPTION_IF(blocks.size() != parsed_blocks.size(), error::wallet_internal_error, "size mismatch");
   THROW_WALLET_EXCEPTION_IF(!m_blockchain.is_in_bounds(current_index), error::out_of_hashchain_bounds_error);
+
+  // Every block must name the block before it as its parent: within the batch, and for the first
+  // block the hash we hold just below the batch. Otherwise a node could put an invented block (say,
+  // with a payment that was never mined) in front of a genuine one, and the wallet would keep it.
+  // Checked for the whole batch before anything in it is scanned or stored.
+  for (size_t i = 1; i < parsed_blocks.size(); ++i)
+    THROW_WALLET_EXCEPTION_IF(parsed_blocks[i].block.prev_id != parsed_blocks[i - 1].hash, error::block_linkage_error,
+        "daemon returned block " + tools::type_to_hex(parsed_blocks[i].hash) + " (height " + std::to_string(start_height + i) +
+        ") whose parent " + tools::type_to_hex(parsed_blocks[i].block.prev_id) + " is not the block before it " +
+        tools::type_to_hex(parsed_blocks[i - 1].hash));
+  if (!parsed_blocks.empty() && start_height > 0 && m_blockchain.is_in_bounds(start_height - 1) &&
+      m_blockchain[start_height - 1] != crypto::null_hash && parsed_blocks[0].block.prev_id != m_blockchain[start_height - 1])
+  {
+    if (parsed_blocks[0].hash == m_blockchain[start_height])
+    {
+      // The first block is the one we hold at start_height, and a block's hash covers its parent,
+      // so it is the hash we hold below it that is wrong (stored before this check existed). Drop
+      // it and everything above it; the refresh then starts again from the blocks below.
+      MWARNING("Stored block " << m_blockchain[start_height - 1] << " at height " << (start_height - 1)
+          << " is not the parent of the block we hold above it; detaching it and refreshing again");
+      handle_reorg(start_height - 1, output_tracker_cache);
+      THROW_WALLET_EXCEPTION(error::block_linkage_error,
+          "detached a stored block that was not part of the chain at height " + std::to_string(start_height - 1) + "; refreshing again");
+    }
+    THROW_WALLET_EXCEPTION(error::block_linkage_error,
+        "daemon returned block " + tools::type_to_hex(parsed_blocks[0].hash) + " (height " + std::to_string(start_height) +
+        ") whose parent " + tools::type_to_hex(parsed_blocks[0].block.prev_id) + " is not our block " +
+        tools::type_to_hex(m_blockchain[start_height - 1]) + " below it");
+  }
 
   tools::threadpool& tpool = tools::threadpool::getInstance();
   tools::threadpool::waiter waiter;
@@ -4521,11 +4553,15 @@ void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blo
   bool first = true, last = false;
   while(m_run.load(std::memory_order_relaxed))
   {
-    uint64_t next_blocks_start_height;
+    uint64_t next_blocks_start_height = 0; // set below: by the pull, or to blocks_start_height when there is none
     std::vector<cryptonote::block_complete_entry> next_blocks;
     std::vector<parsed_block> next_parsed_blocks;
     bool error;
     std::exception_ptr exception;
+    // A failure processing the current batch. Kept apart from `error`, which the pull thread
+    // resets and sets for the next batch, and checked before the "no new blocks" stop below so
+    // that a refused batch is never reported as a successful refresh.
+    std::exception_ptr processing_error;
     try
     {
       // pull the next set of blocks while we're processing the current one
@@ -4537,6 +4573,8 @@ void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blo
         break;
       if (!last)
         tpool.submit(&waiter, [&]{pull_and_parse_next_blocks(start_height, next_blocks_start_height, short_chain_history, blocks, parsed_blocks, next_blocks, next_parsed_blocks, last, error, exception);});
+      else
+        next_blocks_start_height = blocks_start_height; // nothing more to pull: stop (below) once this batch is processed
 
       if (!first)
       {
@@ -4571,12 +4609,21 @@ void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blo
         }
         catch (const std::exception &e)
         {
-          MERROR("Error parsing blocks: " << e.what());
-          error = true;
+          MERROR("Error processing blocks: " << e.what());
+          processing_error = std::current_exception();
         }
         blocks_fetched += added_blocks;
       }
       waiter.wait(&tpool);
+      // Failures are retried below like any other refresh failure, then reported to the caller;
+      // both are checked before the "no new blocks" stop so a failure never ends as a success.
+      if (processing_error)
+        std::rethrow_exception(processing_error);
+      // handle error from async fetching thread
+      if (error)
+      {
+        throw std::runtime_error("proxy exception in refresh thread");
+      }
       if(!first && blocks_start_height == next_blocks_start_height)
       {
         m_node_rpc_proxy.set_height(m_blockchain.size());
@@ -4584,12 +4631,6 @@ void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blo
       }
 
       first = false;
-
-      // handle error from async fetching thread
-      if (error)
-      {
-        throw std::runtime_error("proxy exception in refresh thread");
-      }
 
       // if we've got at least 10 blocks to refresh, assume we're starting
       // a long refresh, and setup a tracking output cache if we need to
@@ -4615,6 +4656,7 @@ void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blo
       {
         LOG_PRINT_L1("Another try pull_blocks (try_count=" << try_count << ")...");
         first = true;
+        last = false; // pull again: a batch that failed may have been the last one
         start_height = 0;
         blocks.clear();
         parsed_blocks.clear();
