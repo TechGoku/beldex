@@ -37,6 +37,14 @@ public:
   cryptonote::NOTIFY_BTENCODED_UPTIME_PROOF::request generate_request() const;
 };
 
+/// Largest bt-encoded proof accepted from the network. A real proof is a flat dict of a few hundred
+/// bytes; the margin leaves room for new fields.
+inline constexpr size_t MAX_SERIALIZED_SIZE = 4096;
+
+/// True if a received proof is no larger than MAX_SERIALIZED_SIZE and its signatures have exactly the
+/// size of their types. Checked before the proof is decoded.
+bool request_sizes_ok(const cryptonote::NOTIFY_BTENCODED_UPTIME_PROOF::request& req);
+
 bool operator==(const Proof& lhs, const Proof& rhs);
 bool operator!=(const Proof& lhs, const Proof& rhs);
 

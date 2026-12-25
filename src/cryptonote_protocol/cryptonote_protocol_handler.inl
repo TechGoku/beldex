@@ -911,7 +911,11 @@ namespace cryptonote
     // submitted automatically by the daemon itself instead of
     // using my own proof relayed by other nodes.
 
-    (void)context;
+    if (!context.handshake_complete())
+    {
+      MDEBUG(context << "Dropping uptime proof received before the handshake");
+      return 1;
+    }
     bool my_uptime_proof_confirmation = false;
     if (m_core.handle_uptime_proof(arg, my_uptime_proof_confirmation))
     {
@@ -943,7 +947,11 @@ namespace cryptonote
     // submitted automatically by the daemon itself instead of
     // using my own proof relayed by other nodes.
 
-    (void)context;
+    if (!context.handshake_complete())
+    {
+      MDEBUG(context << "Dropping uptime proof received before the handshake");
+      return 1;
+    }
     bool my_uptime_proof_confirmation = false;
 
     if (m_core.handle_btencoded_uptime_proof(arg, my_uptime_proof_confirmation))

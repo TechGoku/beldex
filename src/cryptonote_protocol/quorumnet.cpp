@@ -38,6 +38,7 @@
 #include "quorumnet_conn_matrix.h"
 #include "cryptonote_config.h"
 #include "common/random.h"
+#include "common/bt_depth.h"
 
 #include <oxenmq/oxenmq.h>
 #include <oxenc/hex.h>
@@ -467,6 +468,7 @@ bt_dict serialize_vote(const quorum_vote_t &vote) {
 }
 
 quorum_vote_t deserialize_vote(std::string_view v) {
+    tools::check_bt_depth(v);
     const auto &d = bt_deserialize<bt_dict>(v); // throws if not a bt_dict
     quorum_vote_t vote;
     vote.version = get_int<uint8_t>(d.at("v"));
@@ -862,6 +864,7 @@ void handle_flash(Message& m, QnetState& qnet) {
         // No valid data and so no reply tag; we can't send a response
         return;
     }
+    tools::check_bt_depth(m.data[0]);
     auto data = bt_deserialize<bt_dict>(m.data[0]);
 
     auto tag = get_or<uint64_t>(data, "!", 0);
@@ -1173,6 +1176,7 @@ void handle_flash_signature(Message& m, QnetState& qnet) {
 
     // Note: this dict_consumer processes in ASCII-order.  Also worth noting is that we skip over
     // unknown values here (which could be helpful if we want to add fields in the future).
+    tools::check_bt_depth(m.data[0]);
     bt_dict_consumer data{m.data[0]};
 
     // # - hash (32 bytes)
@@ -1417,6 +1421,7 @@ void handle_flash_not_started(Message& m) {
         MERROR("Bad flash not started response: expected one data entry not " << m.data.size());
         return;
     }
+    tools::check_bt_depth(m.data[0]);
     auto data = bt_deserialize<bt_dict>(m.data[0]);
     auto tag = get_int<uint64_t>(data.at("!"));
     auto& error = var::get<std::string>(data.at("e"));
@@ -1436,6 +1441,7 @@ void handle_flash_failure(Message &m) {
         MERROR("Flash failure message not understood: expected one data entry not " << m.data.size());
         return;
     }
+    tools::check_bt_depth(m.data[0]);
     auto data = bt_deserialize<bt_dict>(m.data[0]);
     auto tag = get_int<uint64_t>(data.at("!"));
 
@@ -1460,6 +1466,7 @@ void handle_flash_success(Message& m) {
         MERROR("Flash success message not understood: expected one data entry not " << m.data.size());
         return;
     }
+    tools::check_bt_depth(m.data[0]);
     auto data = bt_deserialize<bt_dict>(m.data[0]);
     auto tag = get_int<uint64_t>(data.at("!"));
 
@@ -1632,6 +1639,7 @@ void handle_POS_participation_bit_or_bitset(Message &m, QnetState& qnet, bool bi
 
   std::string_view const INVALID_ARG_PREFIX = bitset ? "Invalid POS validator bitset: missing required field '"sv
                                                      : "Invalid POS validator bit: missing required field '"sv;
+  tools::check_bt_depth(m.data[0]);
   bt_dict_consumer data{m.data[0]};
   auto type          = (bitset) ? POS::message_type::handshake_bitset : POS::message_type::handshake;
   POS::message msg = POS_parse_msg_header_fields(type, data, INVALID_ARG_PREFIX);
@@ -1652,6 +1660,7 @@ void handle_POS_block_template(Message &m, QnetState &qnet)
   if (m.data.size() != 1)
       throw std::runtime_error("Rejecting POS block template expected one data entry not "s + std::to_string(m.data.size()));
 
+  tools::check_bt_depth(m.data[0]);
   bt_dict_consumer data{m.data[0]};
   std::string_view constexpr INVALID_ARG_PREFIX = "Invalid POS block template: missing required field '"sv;
   POS::message msg = POS_parse_msg_header_fields(POS::message_type::block_template, data, INVALID_ARG_PREFIX);
@@ -1669,6 +1678,7 @@ void handle_POS_random_value_hash(Message &m, QnetState &qnet)
   if (m.data.size() != 1)
       throw std::runtime_error("Rejecting POS random value hash expected one data entry not "s + std::to_string(m.data.size()));
 
+  tools::check_bt_depth(m.data[0]);
   bt_dict_consumer data{m.data[0]};
 
   std::string_view constexpr INVALID_ARG_PREFIX = "Invalid POS random value hash: missing required field '"sv;
@@ -1693,6 +1703,7 @@ void handle_POS_random_value(Message &m, QnetState &qnet)
       throw std::runtime_error("Rejecting POS random value expected one data entry not "s + std::to_string(m.data.size()));
 
   std::string_view constexpr INVALID_ARG_PREFIX = "Invalid POS random value: missing required field '"sv;
+  tools::check_bt_depth(m.data[0]);
   bt_dict_consumer data{m.data[0]};
 
   POS::message msg = POS_parse_msg_header_fields(POS::message_type::random_value, data, INVALID_ARG_PREFIX);
@@ -1714,6 +1725,7 @@ void handle_POS_signed_block(Message &m, QnetState &qnet)
       throw std::runtime_error("Rejecting POS signed block expected one data entry not "s + std::to_string(m.data.size()));
 
   std::string_view constexpr INVALID_ARG_PREFIX = "Invalid POS signed block: missing required field '"sv;
+  tools::check_bt_depth(m.data[0]);
   bt_dict_consumer data{m.data[0]};
   POS::message msg = POS_parse_msg_header_fields(POS::message_type::signed_block, data, INVALID_ARG_PREFIX);
 

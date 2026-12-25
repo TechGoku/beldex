@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 #include <oxenc/bt_serialize.h>
 #include "json_bt.h"
+#include "common/bt_depth.h"
 
 
 namespace cryptonote::rpc {
@@ -125,6 +126,7 @@ auto make_invoke() {
       if (auto body = request.body_view()) {
         if (body->front() == 'd') { // Looks like a bt dict
           rpc.set_bt();
+          tools::check_bt_depth(*body);
           parse_request(rpc, oxenc::bt_dict_consumer{*body});
         }
         else

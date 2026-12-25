@@ -2125,6 +2125,12 @@ namespace cryptonote
   bool core::handle_btencoded_uptime_proof(const NOTIFY_BTENCODED_UPTIME_PROOF::request &req, bool &my_uptime_proof_confirmation)
   {
     crypto::x25519_public_key pkey = {};
+    if (!uptime_proof::request_sizes_ok(req))
+    {
+      MWARNING("Refusing uptime proof: " << req.proof.size() << " byte proof (max " << uptime_proof::MAX_SERIALIZED_SIZE
+          << "), signatures of " << req.sig.size() << " and " << req.ed_sig.size() << " bytes");
+      return false;
+    }
     std::unique_ptr<uptime_proof::Proof> proof;
     try
     {

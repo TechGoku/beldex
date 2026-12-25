@@ -4,6 +4,7 @@
 #include "cryptonote_config.h"
 #include "oxenmq/oxenmq.h"
 #include "oxenc/bt.h"
+#include "common/bt_depth.h"
 #include <fmt/core.h>
 
 #undef BELDEX_DEFAULT_LOG_CATEGORY
@@ -371,6 +372,7 @@ void omq_rpc::on_get_blocks(oxenmq::Message& m)
   uint64_t size_limit;
   try
   {
+    tools::check_bt_depth(m.data[0]);
     get_values(m.data[0],
         "max_count", required{max_count},
         "size_limit", required{size_limit},

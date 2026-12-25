@@ -70,6 +70,7 @@ add_executable(unit_tests
   tx_pool_stats.cpp
   rpc_json_limits.cpp
   wallet_block_linkage.cpp
+  bt_depth_limits.cpp
   coinbase_zero_payouts.cpp
   net.cpp
   node_server.cpp

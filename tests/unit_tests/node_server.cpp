@@ -63,8 +63,10 @@ public:
   std::pair<std::vector<std::shared_ptr<cryptonote::flash_tx>>, std::unordered_set<crypto::hash>> parse_incoming_flashes(const std::vector<cryptonote::serializable_flash_metadata> &flashes) { return {}; }
   int add_flashes(const std::vector<std::shared_ptr<cryptonote::flash_tx>> &flashes) { return 0; }
   bool handle_incoming_block(const cryptonote::blobdata& block_blob, const cryptonote::block *block, cryptonote::block_verification_context& bvc, cryptonote::checkpoint_t const *checkpoint, bool update_miner_blocktemplate = true) { return true; }
-  bool handle_uptime_proof(const cryptonote::NOTIFY_UPTIME_PROOF::request &proof, bool &my_uptime_proof_confirmation) { return false; }
-  bool handle_btencoded_uptime_proof(const cryptonote::NOTIFY_BTENCODED_UPTIME_PROOF::request &proof, bool &my_uptime_proof_confirmation) { return false; }
+  int uptime_proofs_seen = 0;
+  int btencoded_uptime_proofs_seen = 0;
+  bool handle_uptime_proof(const cryptonote::NOTIFY_UPTIME_PROOF::request &proof, bool &my_uptime_proof_confirmation) { ++uptime_proofs_seen; return false; }
+  bool handle_btencoded_uptime_proof(const cryptonote::NOTIFY_BTENCODED_UPTIME_PROOF::request &proof, bool &my_uptime_proof_confirmation) { ++btencoded_uptime_proofs_seen; return false; }
   void pause_mine(){}
   void resume_mine(){}
   bool on_idle(){return true;}
@@ -138,6 +140,50 @@ static bool is_blocked(Server &server, const epee::net_utils::network_address &a
     }
   }
   return false;
+}
+
+// Uptime proofs are decoded by the core; a peer that has not finished the handshake must not get
+// that far (BELDEXAC-1454: a nested proof crashed nodes without any handshake).
+TEST(uptime_proof_gate, dropped_before_the_handshake_handled_after)
+{
+  test_core pr_core;
+  cryptonote::t_cryptonote_protocol_handler<test_core> cprotocol(pr_core);
+  Server server(cprotocol);
+  cprotocol.set_p2p_endpoint(&server);
+
+  cryptonote::NOTIFY_BTENCODED_UPTIME_PROOF::request bt_req;
+  bt_req.proof = "de";
+  bt_req.sig.assign(sizeof(crypto::signature), '\0');
+  bt_req.ed_sig.assign(sizeof(crypto::ed25519_signature), '\0');
+  const std::string bt_blob = epee::serialization::store_t_to_binary(bt_req);
+  cryptonote::NOTIFY_UPTIME_PROOF::request old_req{};
+  const std::string old_blob = epee::serialization::store_t_to_binary(old_req);
+
+  auto deliver = [&](cryptonote::cryptonote_connection_context& ctx) {
+    std::string out;
+    bool handled = false;
+    cprotocol.handle_invoke_map(true, cryptonote::NOTIFY_BTENCODED_UPTIME_PROOF::ID, epee::strspan<uint8_t>(bt_blob), out, ctx, handled);
+    EXPECT_TRUE(handled);
+    handled = false;
+    cprotocol.handle_invoke_map(true, cryptonote::NOTIFY_UPTIME_PROOF::ID, epee::strspan<uint8_t>(old_blob), out, ctx, handled);
+    EXPECT_TRUE(handled);
+  };
+
+  cryptonote::cryptonote_connection_context ctx;
+  ASSERT_EQ(ctx.m_state, cryptonote::cryptonote_connection_context::state_before_handshake);
+  deliver(ctx);
+  EXPECT_EQ(pr_core.btencoded_uptime_proofs_seen, 0);
+  EXPECT_EQ(pr_core.uptime_proofs_seen, 0);
+
+  // a syncing peer has finished the handshake: its proofs are handled
+  ctx.m_state = cryptonote::cryptonote_connection_context::state_synchronizing;
+  deliver(ctx);
+  EXPECT_EQ(pr_core.btencoded_uptime_proofs_seen, 1);
+  EXPECT_EQ(pr_core.uptime_proofs_seen, 1);
+
+  ctx.m_state = cryptonote::cryptonote_connection_context::state_normal;
+  deliver(ctx);
+  EXPECT_EQ(pr_core.btencoded_uptime_proofs_seen, 2);
 }
 
 TEST(ban, add)

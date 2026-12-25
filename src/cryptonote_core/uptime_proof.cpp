@@ -1,5 +1,6 @@
 #include "uptime_proof.h"
 #include "common/string_util.h"
+#include "common/bt_depth.h"
 #include "epee/string_tools.h"
 #include "version.h"
 
@@ -46,6 +47,7 @@ Proof::Proof(const std::string& serialized_proof)
   try {
     using namespace oxenc;
 
+    tools::check_bt_depth(serialized_proof); // the decoder below recurses once per nesting level
     const bt_dict bt_proof = bt_deserialize<bt_dict>(serialized_proof);
     //mnode_version <X,X,X>
     const bt_list& bt_version = var::get<bt_list>(bt_proof.at("v"));
@@ -94,6 +96,13 @@ Proof::Proof(const std::string& serialized_proof)
   }
 }
 
+
+bool request_sizes_ok(const cryptonote::NOTIFY_BTENCODED_UPTIME_PROOF::request& req)
+{
+  return req.proof.size() <= MAX_SERIALIZED_SIZE
+      && req.sig.size() == sizeof(crypto::signature)
+      && req.ed_sig.size() == sizeof(crypto::ed25519_signature);
+}
 
 crypto::hash Proof::hash_uptime_proof() const
 {
