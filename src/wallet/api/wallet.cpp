@@ -119,6 +119,21 @@ namespace {
                *token_id == "native" || *token_id == "NATIVE";
     }
 
+    // BDX when token_id is null_tid, otherwise the token's own units followed by its id.
+    // Used inside log statements, so it only reads metadata the wallet has already
+    // scanned: no daemon request and no nested logging.
+    std::string format_amount(const tools::wallet2& wallet, uint64_t amount, const crypto::token_id& token_id)
+    {
+        if (token_id == crypto::null_tid)
+            return print_money(amount);
+
+        const std::string id = " [" + tools::type_to_hex(token_id) + "]";
+        if (const auto info = wallet.get_validated_token_info(token_id))
+            return print_token_amount(amount, info->decimal_point) +
+                (info->ticker.empty() ? std::string{} : " " + info->ticker) + id;
+        return std::to_string(amount) + " atomic units" + id;
+    }
+
     void checkMultisigWalletReady(LockedWallet& wallet) {
         if (!wallet.wallet)
             throw std::runtime_error("Wallet is not initialized yet");
@@ -188,17 +203,20 @@ struct Wallet2CallbackImpl : public tools::i_wallet2_callback
     }
 
     EXPORT
-    void on_money_received(uint64_t height, const crypto::hash &txid, const cryptonote::transaction& tx, uint64_t amount, const cryptonote::subaddress_index& subaddr_index, uint64_t unlock_time, bool flash) override
+    void on_money_received(uint64_t height, const crypto::hash &txid, const cryptonote::transaction& tx, uint64_t amount, const cryptonote::subaddress_index& subaddr_index, uint64_t unlock_time, bool flash, const crypto::token_id& token_id) override
     {
         std::string tx_hash = tools::type_to_hex(txid);
 
         LOG_PRINT_L3(__FUNCTION__ << ": money received." << (flash ? "flash: " : "height: ") << height
                      << ", tx: " << tx_hash
-                     << ", amount: " << print_money(amount)
+                     << ", amount: " << format_amount(*m_wallet->m_wallet_ptr, amount, token_id)
                      << ", idx: " << subaddr_index);
         // do not signal on received tx if wallet is not syncronized completely
         if (m_listener && m_wallet->synchronized()) {
-            m_listener->moneyReceived(tx_hash, amount);
+            if (token_id == crypto::null_tid)
+                m_listener->moneyReceived(tx_hash, amount);
+            else
+                m_listener->tokenReceived(tx_hash, tools::type_to_hex(token_id), amount);
             m_listener->updated();
         }
     }
@@ -211,11 +229,14 @@ struct Wallet2CallbackImpl : public tools::i_wallet2_callback
 
         LOG_PRINT_L3(__FUNCTION__ << ": unconfirmed money received. height:  " << height
                      << ", tx: " << tx_hash
-                     << ", amount: " << print_money(amount)
+                     << ", amount: " << format_amount(*m_wallet->m_wallet_ptr, amount, token_id)
                      << ", idx: " << subaddr_index);
         // do not signal on received tx if wallet is not syncronized completely
         if (m_listener && m_wallet->synchronized()) {
-            m_listener->unconfirmedMoneyReceived(tx_hash, amount);
+            if (token_id == crypto::null_tid)
+                m_listener->unconfirmedMoneyReceived(tx_hash, amount);
+            else
+                m_listener->unconfirmedTokenReceived(tx_hash, tools::type_to_hex(token_id), amount);
             m_listener->updated();
         }
     }
@@ -233,11 +254,14 @@ struct Wallet2CallbackImpl : public tools::i_wallet2_callback
         std::string tx_hash = tools::type_to_hex(txid);
         LOG_PRINT_L3(__FUNCTION__ << ": money spent. height:  " << height
                      << ", tx: " << tx_hash
-                     << ", amount: " << (token_id == crypto::null_tid ? print_money(amount) : std::to_string(amount))
+                     << ", amount: " << format_amount(*m_wallet->m_wallet_ptr, amount, token_id)
                      << ", idx: " << subaddr_index);
         // do not signal on sent tx if wallet is not syncronized completely
         if (m_listener && m_wallet->synchronized()) {
-            m_listener->moneySpent(tx_hash, amount);
+            if (token_id == crypto::null_tid)
+                m_listener->moneySpent(tx_hash, amount);
+            else
+                m_listener->tokenSpent(tx_hash, tools::type_to_hex(token_id), amount);
             m_listener->updated();
         }
     }

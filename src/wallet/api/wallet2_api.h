@@ -381,21 +381,21 @@ struct WalletListener
 {
     virtual ~WalletListener() = 0;
     /**
-     * @brief moneySpent - called when money spent
+     * @brief moneySpent - called when native BDX is spent
      * @param txId       - transaction id
      * @param amount     - amount
      */
     virtual void moneySpent(const std::string &txId, uint64_t amount) = 0;
 
     /**
-     * @brief moneyReceived - called when money received
+     * @brief moneyReceived - called when native BDX is received
      * @param txId          - transaction id
      * @param amount        - amount
      */
     virtual void moneyReceived(const std::string &txId, uint64_t amount) = 0;
 
    /**
-    * @brief unconfirmedMoneyReceived - called when payment arrived in tx pool
+    * @brief unconfirmedMoneyReceived - called when a native BDX payment arrives in the tx pool
     * @param txId          - transaction id
     * @param amount        - amount
     */
@@ -452,6 +452,33 @@ struct WalletListener
      * @brief If the listener is created before the wallet this enables to set created wallet object
      */
     virtual void onSetWallet(Wallet * wallet) { (void)wallet; };
+
+    /**
+     * @brief tokenReceived - called when a privacy token is received in a mined or flash transaction.
+     *                        moneyReceived is not called for tokens. Does nothing by default.
+     * @param txId          - transaction id
+     * @param tokenId       - token id (hex)
+     * @param amount        - amount in the token's own atomic units, not BDX
+     */
+    virtual void tokenReceived(const std::string &txId, const std::string &tokenId, uint64_t amount) { (void)txId; (void)tokenId; (void)amount; }
+
+    /**
+     * @brief unconfirmedTokenReceived - called when a privacy token payment arrives in the tx pool.
+     *        unconfirmedMoneyReceived is not called for tokens. Does nothing by default.
+     * @param txId    - transaction id
+     * @param tokenId - token id (hex)
+     * @param amount  - amount in the token's own atomic units, not BDX
+     */
+    virtual void unconfirmedTokenReceived(const std::string &txId, const std::string &tokenId, uint64_t amount) { (void)txId; (void)tokenId; (void)amount; }
+
+    /**
+     * @brief tokenSpent - called when a privacy token is spent.
+     *        moneySpent is not called for tokens. Does nothing by default.
+     * @param txId    - transaction id
+     * @param tokenId - token id (hex)
+     * @param amount  - amount in the token's own atomic units, not BDX
+     */
+    virtual void tokenSpent(const std::string &txId, const std::string &tokenId, uint64_t amount) { (void)txId; (void)tokenId; (void)amount; }
 };
 
 

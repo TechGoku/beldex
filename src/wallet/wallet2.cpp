@@ -2871,7 +2871,7 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
             else
               LOG_PRINT_L2("Received money: " << print_money(td.amount()) << ", with tx: " << txid);
             if (!ignore_callbacks && 0 != m_callback)
-              m_callback->on_money_received(height, txid, tx, td.m_amount, td.m_subaddr_index, td.m_tx.unlock_time, flash);
+              m_callback->on_money_received(height, txid, tx, td.m_amount, td.m_subaddr_index, td.m_tx.unlock_time, flash, td.m_token_id);
           }
           total_received_1 += amount;
           notify = true;
@@ -3095,7 +3095,7 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
             else
               LOG_PRINT_L2("Received money: " << print_money(transfer.amount()) << ", with tx: " << txid);
             if (!ignore_callbacks && 0 != m_callback)
-              m_callback->on_money_received(height, txid, tx, transfer.m_amount, transfer.m_subaddr_index, transfer.m_tx.unlock_time, flash);
+              m_callback->on_money_received(height, txid, tx, transfer.m_amount, transfer.m_subaddr_index, transfer.m_tx.unlock_time, flash, transfer.m_token_id);
           }
           total_received_1 += extra_amount;
           notify = true;

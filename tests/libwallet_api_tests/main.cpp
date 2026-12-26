@@ -1796,6 +1796,15 @@ struct MyWalletListener : public Wallet::WalletListener
         cv_receive.notify_one();
     }
 
+    // Not added to total_rx: the amount is in the token's units, not BDX.
+    void tokenReceived(const std::string &txId, const std::string &tokenId, uint64_t amount) override
+    {
+        std::cout << "wallet: " << wallet->mainAddress() << "**** just received token ("
+                  << txId  << ", " << amount << " atomic units of " << tokenId << ")" << std::endl;
+        receive_triggered = true;
+        cv_receive.notify_one();
+    }
+
     virtual void unconfirmedMoneyReceived(const std::string &txId, uint64_t amount)
     {
         std::cout << "wallet: " << wallet->mainAddress() << "**** just received unconfirmed money ("
@@ -1804,6 +1813,22 @@ struct MyWalletListener : public Wallet::WalletListener
         // total_rx += amount;
         // receive_triggered = true;
         // cv_receive.notify_one();
+    }
+
+    void unconfirmedTokenReceived(const std::string &txId, const std::string &tokenId, uint64_t amount) override
+    {
+        std::cout << "wallet: " << wallet->mainAddress() << "**** just received unconfirmed token ("
+                  << txId  << ", " << amount << " atomic units of " << tokenId << ")" << std::endl;
+        // Don't trigger receive until tx is mined
+    }
+
+    // Not added to total_tx: the amount is in the token's units, not BDX.
+    void tokenSpent(const std::string &txId, const std::string &tokenId, uint64_t amount) override
+    {
+        std::cerr << "wallet: " << wallet->mainAddress() << "**** just spent token ("
+                  << txId  << ", " << amount << " atomic units of " << tokenId << ")" << std::endl;
+        send_triggered = true;
+        cv_send.notify_one();
     }
 
     virtual void newBlock(uint64_t height)

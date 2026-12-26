@@ -39,6 +39,8 @@
 #include <thread>
 
 
+class wallet_api_accessor_test;
+
 namespace Wallet {
 class TransactionHistoryImpl;
 class PendingTransactionImpl;
@@ -334,6 +336,7 @@ private:
     friend class UnsignedTransactionImpl;    
     friend class TransactionHistoryImpl;
     friend struct Wallet2CallbackImpl;
+    friend class ::wallet_api_accessor_test;
     friend class AddressBookImpl;
     friend class SubaddressImpl;
     friend class SubaddressAccountImpl;

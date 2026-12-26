@@ -5199,7 +5199,7 @@ void simple_wallet::on_new_block(uint64_t height, const cryptonote::block& block
     m_refresh_progress_reporter.update(height, false,m_wallet->nettype());
 }
 //----------------------------------------------------------------------------------------------------
-void simple_wallet::on_money_received(uint64_t height, const crypto::hash &txid, const cryptonote::transaction& tx, uint64_t amount, const cryptonote::subaddress_index& subaddr_index, uint64_t unlock_time, bool flash)
+void simple_wallet::on_money_received(uint64_t height, const crypto::hash &txid, const cryptonote::transaction& tx, uint64_t amount, const cryptonote::subaddress_index& subaddr_index, uint64_t unlock_time, bool flash, const crypto::token_id& token_id)
 {
   if (m_locked)
     return;
@@ -5211,7 +5211,7 @@ void simple_wallet::on_money_received(uint64_t height, const crypto::hash &txid,
     else
       m << tr("Height ") << height << ", ";
     m << tr("txid ") << txid << ", ";
-    m << format_received_amount(*m_wallet, txid, subaddr_index, amount, unlock_time, true) << ", ";
+    m << format_amount_with_token_id(*m_wallet, amount, token_id == crypto::null_tid ? "" : tools::type_to_hex(token_id), true) << ", ";
     m << tr("idx ") << subaddr_index;
   }
 
