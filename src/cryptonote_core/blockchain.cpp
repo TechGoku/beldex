@@ -2226,6 +2226,58 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
 
   // NOTE: Execute Alt Block Hooks
   {
+    // NOTE: After a restart with --keep-alt-blocks, persisted alt blocks survive but the
+    // in-memory alt state the hooks maintain (the Master Node list's alt_state) is not
+    // rebuilt on startup. Without it the hook cannot find the parent state of a block that
+    // extends a persisted alt block and throws, and because the alt row is already committed
+    // the block can never be retried, so the node cannot reorg onto that chain.
+    //
+    // Replay this block's ancestors through the hooks first (oldest first: alt_chain runs from
+    // the block after the fork point on the main chain up to this block's parent), so their
+    // state is rebuilt before the hooks see the new block. A hook that already holds a
+    // block's state returns immediately, so in the usual case this only re-reads the
+    // ancestors' TXs; alt chains are short because they cannot fork below the immutable
+    // checkpoint. The replay is best-effort: an ancestor whose TXs can no longer be found is
+    // skipped, and the hooks decide whether its state was needed, so this can only let
+    // through a block that would otherwise fail, never reject one that would pass.
+    auto gather_block_txs = [this](const block& blk, std::vector<transaction>& txs) -> bool {
+      std::unordered_set<crypto::hash> missed;
+      if (!get_transactions(blk.tx_hashes, txs, &missed))
+        return false;
+
+      for (crypto::hash const &missed_tx : missed)
+      {
+        cryptonote::blobdata blob;
+        transaction tx;
+        if (!m_tx_pool.get_transaction(missed_tx, blob) || !parse_and_validate_tx_from_blob(blob, tx))
+          return false;
+        txs.push_back(tx);
+      }
+      return true;
+    };
+
+    for (const block_extended_info& bei : alt_chain)
+    {
+      std::vector<transaction> ancestor_txs;
+      if (!gather_block_txs(bei.bl, ancestor_txs))
+      {
+        LOG_PRINT_L1("Could not gather TXs to replay ancestor alt block " << get_block_hash(bei.bl) << " at height " << bei.height);
+        continue;
+      }
+
+      block_add_info ancestor_hook_data{bei.bl, ancestor_txs, bei.checkpointed ? &bei.checkpoint : nullptr};
+      for (const auto& hook : m_alt_block_add_hooks)
+      {
+        try{
+          hook(ancestor_hook_data);
+        }
+        catch(const std::exception& e){
+          LOG_PRINT_L1("Failed to replay ancestor alt block " << get_block_hash(bei.bl) << " at height " << bei.height << ": " << e.what());
+          return false;
+        }
+      }
+    }
+
     std::vector<transaction> txs;
     std::unordered_set<crypto::hash> missed;
     if (!get_transactions(b.tx_hashes, txs, &missed))
