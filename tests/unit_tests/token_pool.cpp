@@ -235,6 +235,18 @@ protected:
       throw std::runtime_error("Cannot encode burning tx");
     return result;
   }
+  // Stamps `id` as failed at the genesis block, as is_transaction_ready_to_go does.
+  void stamp_failed(const crypto::hash& id)
+  {
+    txpool_tx_meta_t meta;
+    if (!db->get_txpool_tx_meta(id, meta))
+      throw std::runtime_error("tx not in the pool");
+    meta.last_failed_height = 0;
+    meta.last_failed_id = db->get_block_hash_from_height(0);
+    db_wtxn_guard guard(db);
+    db->update_txpool_tx(id, meta);
+    guard.stop();
+  }
   // A BNS tx for `name`: a buy, or an update of an existing record. Its signature is not
   // checked here; only spend validation is substituted and this fixture never reaches the
   // name database.
@@ -455,6 +467,33 @@ TEST_F(TokenPool, SameTokenPairsConflictExceptBurnsIncludingReorgRestores)
       EXPECT_EQ(pool.get_transactions_count(), 3);
       clear();
     }
+}
+
+// A token op stamped as failed at template time can become valid once a later
+// block changes the registry, so a new block must clear the stamp; otherwise
+// the op is never mined and holds its token's pending slot until it expires.
+TEST_F(TokenPool, NewBlockClearsTheFailureStampOfAPooledTokenOp)
+{
+  const auto mint = insert(tx(1, 1, 1), 1, /*verified=*/true, /*kept_by_block=*/true);
+  ASSERT_EQ(block_template().tx_hashes, std::vector<crypto::hash>{mint});
+
+  stamp_failed(mint);
+  EXPECT_TRUE(block_template().tx_hashes.empty());
+  EXPECT_TRUE(tx_pool_test_access::duplicate(pool, tx(1, 1, 2)));
+
+  block blk{};
+  blk.major_version = feature::PRIVACY_TOKENS;
+  blk.miner_tx.vin.emplace_back(txin_gen{101});
+  ASSERT_TRUE(pool.on_blockchain_inc(blk));
+  // The block cleared the substituted spend validation; restore it.
+  tx_pool_test_access::validated(pool, mint);
+
+  EXPECT_EQ(block_template().tx_hashes, std::vector<crypto::hash>{mint});
+  txpool_tx_meta_t meta;
+  ASSERT_TRUE(db->get_txpool_tx_meta(mint, meta));
+  EXPECT_EQ(meta.last_failed_height, 0);
+  EXPECT_EQ(meta.last_failed_id, crypto::null_hash);
+  EXPECT_TRUE(meta.kept_by_block);
 }
 
 // Two BNS txs for one name cannot both be valid in one block: the second buy

@@ -1773,6 +1773,27 @@ namespace cryptonote
           MERROR("Failed to get tx meta from txpool to re-validate a token operation");
           continue;
         }
+
+        // A token op that failed at template time is skipped until the stamped
+        // block changes, but it can become valid once a later block changes the
+        // registry (e.g. a reorged mint whose registration is mined again).
+        // Clear the stamp so the next template re-checks it.
+        if (meta.last_failed_id != crypto::null_hash)
+        {
+          meta.last_failed_height = 0;
+          meta.last_failed_id = crypto::null_hash;
+          try
+          {
+            LockedTXN txn(m_blockchain);
+            m_blockchain.update_txpool_tx(tx_hash, meta);
+            txn.commit();
+          }
+          catch (const std::exception &e)
+          {
+            MERROR("Failed to clear the failure stamp of token operation tx " << tx_hash << ": " << e.what());
+          }
+        }
+
         if (meta.kept_by_block)
           continue;
 
