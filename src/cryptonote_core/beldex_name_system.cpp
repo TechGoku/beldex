@@ -877,9 +877,20 @@ bool validate_bns_name(std::string name, std::string *reason)
 
 std::optional<cryptonote::address_parse_info> encrypted_wallet_value_to_info(std::string name, std::string encrypted_value, std::string nonce)
 {
+  // Both strings come from the daemon: check them before anything is copied into the fixed-size
+  // mapping_value buffer.
+  if (encrypted_value.size() > 2 * mapping_value::BUFFER_SIZE ||
+      nonce.size() != 2 * crypto_aead_xchacha20poly1305_ietf_NPUBBYTES ||
+      !oxenc::is_hex(encrypted_value) || !oxenc::is_hex(nonce))
+    return std::nullopt;
+
+  mapping_value record;
+  if (!mapping_value::validate_encrypted(mapping_type::wallet, oxenc::from_hex(encrypted_value) + oxenc::from_hex(nonce), &record))
+    return std::nullopt;
+
   std::string lower_name = tools::lowercase_ascii_string(std::move(name));
-  mapping_value record(oxenc::from_hex(encrypted_value), oxenc::from_hex(nonce));
-  record.decrypt(lower_name, mapping_type::wallet);
+  if (!record.decrypt(lower_name, mapping_type::wallet))
+    return std::nullopt;
   return record.get_wallet_address_info();
 }
 
@@ -1070,14 +1081,6 @@ bool mapping_value::validate_encrypted(mapping_type type, std::string_view value
   return true;
 }
 
-
-mapping_value::mapping_value(std::string encrypted_value, std::string nonce): buffer{0}
-{
-  auto it = std::copy(encrypted_value.begin(), encrypted_value.end(), buffer.begin());
-  std::copy(nonce.begin(), nonce.end(), it);
-  len = encrypted_value.size() + nonce.size();
-  encrypted = true;
-}
 
 mapping_value::mapping_value() : buffer{0},encrypted(false),len(0){}
 

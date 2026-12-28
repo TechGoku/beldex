@@ -115,7 +115,6 @@ struct mapping_value
   static bool validate_encrypted(mapping_type type, std::string_view value, mapping_value *blob = nullptr, std::string *reason = nullptr);
 
   mapping_value();
-  mapping_value(std::string encrypted_value, std::string nonce);
 };
 inline std::ostream &operator<<(std::ostream &os, mapping_value const &v) { return os << oxenc::to_hex(v.to_view()); }
 

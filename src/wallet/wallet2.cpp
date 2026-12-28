@@ -8240,7 +8240,8 @@ std::optional<std::string> wallet2::resolve_address(std::string address, uint64_
         {"name_hash", b64_hashed_name}
       };
       auto [success, addr_response] = resolve(req_params);
-      if (success && addr_response.contains("encrypted_value") && addr_response["encrypted_value"].is_string())
+      if (success && addr_response.contains("encrypted_value") && addr_response["encrypted_value"].is_string()
+          && addr_response.contains("nonce") && addr_response["nonce"].is_string())
       {
         std::optional<cryptonote::address_parse_info> addr_info = bns::encrypted_wallet_value_to_info(name, addr_response["encrypted_value"].get<std::string>(), addr_response["nonce"].get<std::string>());
         if (addr_info)

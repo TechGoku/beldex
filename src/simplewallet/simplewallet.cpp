@@ -5144,7 +5144,7 @@ bool simple_wallet::set_daemon(const std::vector<std::string>& args)
   }
 
   LOCK_IDLE_SCOPE();
-  m_wallet->init(daemon_url);
+  m_wallet->init(daemon_url, std::nullopt, "", 0, is_local);
 
   if (args.size() == 2)
   {
