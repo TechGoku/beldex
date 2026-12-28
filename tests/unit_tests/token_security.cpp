@@ -1000,6 +1000,30 @@ TEST_F(TokenSecurity, BlockAllowsOneRegisterMintOrUpdatePerToken)
   }
 }
 
+TEST_F(TokenSecurity, NativeCoinNamesAreReservedForTickerAndFullName)
+{
+  std::string error;
+  for (const char* reserved : {"BDX", "bdx", "Bdx", "BELDEX", "beldex", "Beldex"})
+  {
+    auto d = registration.descriptor;
+    d.ticker = reserved;
+    EXPECT_FALSE(validate_token_descriptor_for_registration(d, error)) << reserved;
+    EXPECT_NE(error.find("ticker is reserved"), std::string::npos) << error;
+
+    d = registration.descriptor;
+    d.full_name = reserved;
+    EXPECT_FALSE(validate_token_descriptor_for_registration(d, error)) << reserved;
+    EXPECT_NE(error.find("full_name is reserved"), std::string::npos) << error;
+  }
+  // Names that merely contain the reserved words are not an exact match.
+  for (const char* ok : {"BDXT", "Beldex Token", "My Beldex"})
+  {
+    auto d = registration.descriptor;
+    d.full_name = ok;
+    EXPECT_TRUE(validate_token_descriptor_for_registration(d, error)) << ok << ": " << error;
+  }
+}
+
 TEST_F(TokenSecurity, MetaInfoMustBeUtf8)
 {
   std::string error;

@@ -29,13 +29,13 @@ namespace
   // The native coin's ticker and name are reserved (in any letter case) so a
   // token can never be displayed as if it were BDX. Entries must be written
   // with upper-case letters; digits are compared as-is.
-  bool token_ticker_reserved(std::string_view ticker)
+  bool token_name_reserved(std::string_view name)
   {
-    constexpr std::string_view reserved_tickers[] = {"BDX", "BELDEX"};
-    for (const std::string_view reserved : reserved_tickers)
+    constexpr std::string_view reserved_names[] = {"BDX", "BELDEX"};
+    for (const std::string_view reserved : reserved_names)
     {
-      if (ticker.size() == reserved.size() &&
-          std::equal(ticker.begin(), ticker.end(), reserved.begin(),
+      if (name.size() == reserved.size() &&
+          std::equal(name.begin(), name.end(), reserved.begin(),
               [](unsigned char a, unsigned char b) {
                 return (ascii_alpha(a) ? static_cast<unsigned char>(a & ~0x20u) : a) == b;
               }))
@@ -156,7 +156,7 @@ bool validate_token_descriptor_for_registration(const token_descriptor_base& des
             " ASCII alphanumeric characters";
     return false;
   }
-  if (token_ticker_reserved(descriptor.ticker))
+  if (token_name_reserved(descriptor.ticker))
   {
     error = "ticker is reserved for the native coin";
     return false;
@@ -165,6 +165,11 @@ bool validate_token_descriptor_for_registration(const token_descriptor_base& des
   {
     error = "full_name is invalid; expected 1-" + std::to_string(TOKEN_FULL_NAME_MAX_LENGTH) +
             " ASCII alphanumeric, space, '_', '-' or '.' characters";
+    return false;
+  }
+  if (token_name_reserved(descriptor.full_name))
+  {
+    error = "full_name is reserved for the native coin";
     return false;
   }
   if (descriptor.decimal_point > TOKEN_MAX_DECIMAL_POINT)
