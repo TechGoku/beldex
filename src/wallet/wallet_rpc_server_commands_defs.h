@@ -50,7 +50,7 @@
 // advance which version they will stop working with
 // Don't go over 32767 for any of these
 #define WALLET_RPC_VERSION_MAJOR 1
-#define WALLET_RPC_VERSION_MINOR 18
+#define WALLET_RPC_VERSION_MINOR 19
 #define MAKE_WALLET_RPC_VERSION(major,minor) (((major)<<16)|(minor))
 #define WALLET_RPC_VERSION MAKE_WALLET_RPC_VERSION(WALLET_RPC_VERSION_MAJOR, WALLET_RPC_VERSION_MINOR)
 
@@ -602,6 +602,7 @@ namespace tools::wallet_rpc {
       std::string unsigned_txset; // Set of unsigned tx returned by "transfer" or "transfer_split" methods.
       bool export_raw;            // (Optional) If true, return the raw transaction data. (Defaults to false)
       bool get_tx_keys;           // (Optional) Return the transaction keys after sending.
+      bool allow_locked;          // (Optional) Sign even if the transaction has a non-zero unlock_time. Check it with "describe_transfer" first: the wallet that prepared the transaction chose it. (Defaults to false)
 
       KV_MAP_SERIALIZABLE
     };
@@ -2060,6 +2061,7 @@ BELDEX_RPC_DOC_INTROSPECT
     struct request
     {
       std::string tx_data_hex; // Multisig transaction in hex format, as returned by transfer under `multisig_txset`.
+      bool allow_locked;       // (Optional) Sign even if the transaction has a non-zero unlock_time. Check it with "describe_transfer" first: the wallet that prepared the transaction chose it. (Defaults to false)
 
       KV_MAP_SERIALIZABLE
     };

@@ -342,6 +342,7 @@ KV_SERIALIZE_MAP_CODE_BEGIN(SIGN_TRANSFER::request)
   KV_SERIALIZE(unsigned_txset)
   KV_SERIALIZE_OPT(export_raw, false)
   KV_SERIALIZE_OPT(get_tx_keys, false)
+  KV_SERIALIZE_OPT(allow_locked, false)
 KV_SERIALIZE_MAP_CODE_END()
 
 
@@ -1076,6 +1077,7 @@ KV_SERIALIZE_MAP_CODE_END()
 
 KV_SERIALIZE_MAP_CODE_BEGIN(SIGN_MULTISIG::request)
   KV_SERIALIZE(tx_data_hex)
+  KV_SERIALIZE_OPT(allow_locked, false)
 KV_SERIALIZE_MAP_CODE_END()
 
 

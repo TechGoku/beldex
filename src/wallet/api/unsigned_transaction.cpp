@@ -61,7 +61,7 @@ UnsignedTransactionImpl::~UnsignedTransactionImpl()
 }
 
 EXPORT
-bool UnsignedTransactionImpl::sign(std::string_view signedFileName_)
+bool UnsignedTransactionImpl::sign(std::string_view signedFileName_, bool allowLocked)
 {
   auto signedFileName = fs::u8path(signedFileName_);
   if(m_wallet.watchOnly())
@@ -72,7 +72,7 @@ bool UnsignedTransactionImpl::sign(std::string_view signedFileName_)
   std::vector<tools::wallet2::pending_tx> ptx;
   try
   {
-    bool r = m_wallet.wallet()->sign_tx(m_unsigned_tx_set, signedFileName, ptx);
+    bool r = m_wallet.wallet()->sign_tx(m_unsigned_tx_set, signedFileName, ptx, false /*export_raw*/, allowLocked);
     if (!r)
     {
       m_status = {Status_Error, tr("Failed to sign transaction")};
@@ -111,6 +111,7 @@ bool UnsignedTransactionImpl::checkLoadedTx(const std::function<size_t()> get_nu
   std::map<std::pair<crypto::token_id, std::string>, uint64_t> token_dests;
   std::set<std::string> tx_types;
   std::string token_operation_string;
+  std::string lock_string;
   for (size_t n = 0; n < get_num_txes(); ++n)
   {
     const wallet::tx_construction_data &cd = get_tx(n);
@@ -152,6 +153,8 @@ bool UnsignedTransactionImpl::checkLoadedTx(const std::function<size_t()> get_nu
       for (const auto& line : m_wallet.m_wallet_ptr->describe_token_operation(token_op))
         token_operation_string += (boost::format(tr("Transaction %lu: %s. ")) % (unsigned long)(n + 1) % line).str();
     }
+    if (const std::string lock = m_wallet.m_wallet_ptr->describe_output_lock(cd); !lock.empty())
+      lock_string += (boost::format(tr("Transaction %lu: %s ")) % (unsigned long)(n + 1) % lock).str();
     for (size_t s = 0; s < cd.sources.size(); ++s)
     {
       size_t ring_size = cd.sources[s].outputs.size();
@@ -259,7 +262,7 @@ bool UnsignedTransactionImpl::checkLoadedTx(const std::function<size_t()> get_nu
   else
     change_string += tr("no change");
   uint64_t fee = amount - amount_to_dests;
-  m_confirmationMessage = token_operation_string + (boost::format(tr("Loaded %lu transactions (operation: %s), for %s, fee %s, %s, %s, with min ring size %lu. %s")) % (unsigned long)get_num_txes() % type_string % cryptonote::print_money(amount) % cryptonote::print_money(fee) % dest_string % change_string % (unsigned long)min_ring_size % extra_message).str();
+  m_confirmationMessage = lock_string + token_operation_string + (boost::format(tr("Loaded %lu transactions (operation: %s), for %s, fee %s, %s, %s, with min ring size %lu. %s")) % (unsigned long)get_num_txes() % type_string % cryptonote::print_money(amount) % cryptonote::print_money(fee) % dest_string % change_string % (unsigned long)min_ring_size % extra_message).str();
   return true;
 }
 

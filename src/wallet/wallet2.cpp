@@ -1953,6 +1953,65 @@ bool wallet2::get_token_operation_details(const wallet::tx_construction_data& cd
   return true;
 }
 //----------------------------------------------------------------------------------------------------
+std::string wallet2::describe_output_lock(const wallet::tx_construction_data& cd) const
+{
+  if (cd.unlock_time == 0)
+    return {};
+
+  const auto duration = [](double days) {
+    return days < 730 ? (boost::format(tr("%.1f days")) % days).str() : (boost::format(tr("%.0f years")) % (days / 365.25)).str();
+  };
+
+  std::string text = tr("WARNING: outputs are LOCKED until ");
+  if (cd.unlock_time < MAX_BLOCK_NUMBER)
+  {
+    text += tr("block ") + std::to_string(cd.unlock_time);
+    // A cold wallet may be far behind the chain, so say which block the estimate starts from.
+    const uint64_t height = get_blockchain_current_height();
+    if (cd.unlock_time > height)
+      text += " (" + duration((cd.unlock_time - height) / (double)BLOCKS_PER_DAY) + tr(" after block ") + std::to_string(height) +
+          tr(", the last one this wallet knows)");
+  }
+  else
+  {
+    text += tr("unix time ") + std::to_string(cd.unlock_time);
+    const uint64_t now = time(NULL);
+    if (cd.unlock_time > now)
+      text += " (" + duration((cd.unlock_time - now) / 86400.) + tr(" from now)");
+  }
+
+  // Same rule as construct_tx_with_tx_key: from v3 on, the first output equal to change_dts is not
+  // locked; every other output is, including others that return to this wallet.
+  bool change_exempt = cryptonote::transaction::get_max_version_for_hf(cd.hf_version) >= txversion::v3_per_output_unlock_times;
+  std::map<crypto::token_id, uint64_t> own_locked;
+  for (const auto& d : cd.splitted_dsts)
+  {
+    if (change_exempt && d == cd.change_dts)
+      change_exempt = false;
+    else if (d.amount > 0 && get_subaddress_index(d.addr))
+      own_locked[d.token_id] += d.amount;
+  }
+
+  if (own_locked.empty())
+    return text + tr(". Nothing returning to this wallet is locked.");
+
+  text += tr(". This includes ");
+  bool first = true;
+  for (const auto& [token_id, amount] : own_locked)
+  {
+    if (!first)
+      text += tr(" and ");
+    first = false;
+    if (token_id == crypto::null_tid)
+      text += cryptonote::print_money(amount) + " BDX";
+    else if (const auto info = get_validated_token_info(token_id))
+      text += cryptonote::print_token_amount(amount, info->decimal_point) + " " + info->ticker + tr(" [token ") + tools::type_to_hex(token_id) + "]";
+    else
+      text += std::to_string(amount) + tr(" atomic units of token ") + tools::type_to_hex(token_id);
+  }
+  return text + tr(" returning to YOUR wallet.");
+}
+//----------------------------------------------------------------------------------------------------
 std::vector<std::string> wallet2::describe_token_operation(const token_operation_details& details) const
 {
   using op_type = cryptonote::token_descriptor_operation_type;
@@ -8894,7 +8953,7 @@ bool wallet2::parse_unsigned_tx_from_str(std::string_view s, unsigned_tx_set &ex
   return true;
 }
 //----------------------------------------------------------------------------------------------------
-bool wallet2::sign_tx(const fs::path& unsigned_filename, const fs::path& signed_filename, std::vector<wallet2::pending_tx>& txs, std::function<bool(const unsigned_tx_set&)> accept_func, bool export_raw)
+bool wallet2::sign_tx(const fs::path& unsigned_filename, const fs::path& signed_filename, std::vector<wallet2::pending_tx>& txs, std::function<bool(const unsigned_tx_set&)> accept_func, bool export_raw, bool allow_locked)
 {
   unsigned_tx_set exported_txs;
   if(!load_unsigned_tx(unsigned_filename, exported_txs))
@@ -8905,10 +8964,17 @@ bool wallet2::sign_tx(const fs::path& unsigned_filename, const fs::path& signed_
     LOG_PRINT_L1("Transactions rejected by callback");
     return false;
   }
-  return sign_tx(exported_txs, signed_filename, txs, export_raw);
+  return sign_tx(exported_txs, signed_filename, txs, export_raw, allow_locked);
 }
 //----------------------------------------------------------------------------------------------------
-bool wallet2::sign_tx(unsigned_tx_set &exported_txs, std::vector<wallet2::pending_tx> &txs, signed_tx_set &signed_txes)
+// True if the transaction creates the very output claimed as change (address, asset and amount). More
+// than one may match: the user can send themselves an amount equal to their change.
+static bool change_matches_an_output(const wallet::tx_construction_data& cd)
+{
+  return std::find(cd.splitted_dsts.begin(), cd.splitted_dsts.end(), cd.change_dts) != cd.splitted_dsts.end();
+}
+//----------------------------------------------------------------------------------------------------
+bool wallet2::sign_tx(unsigned_tx_set &exported_txs, std::vector<wallet2::pending_tx> &txs, signed_tx_set &signed_txes, bool allow_locked)
 {
   import_outputs(exported_txs.transfers);
 
@@ -8938,15 +9004,15 @@ bool wallet2::sign_tx(unsigned_tx_set &exported_txs, std::vector<wallet2::pendin
       THROW_WALLET_EXCEPTION_IF(!get_subaddress_index(sd.change_dts.addr), error::wallet_internal_error,
           "Refusing to sign: the claimed change address does not belong to this wallet (a compromised "
           "watch-only wallet may be trying to disguise a payment to a third party as your change)");
-      // The claimed change must be an output this transaction actually
-      // creates: same address, same asset, covered by the amount paid there.
-      uint64_t paid_to_change_addr = 0;
-      for (const auto &d : sd.splitted_dsts)
-        if (d.token_id == sd.change_dts.token_id && d.addr == sd.change_dts.addr)
-          paid_to_change_addr += d.amount;
-      THROW_WALLET_EXCEPTION_IF(paid_to_change_addr < sd.change_dts.amount, error::wallet_internal_error,
-          "Refusing to sign: the claimed change is larger than what the transaction pays back to this wallet");
+      // The claimed change must be an output this transaction actually creates:
+      // same address, asset and amount. A claim that is merely covered by a larger
+      // output is not enough: construct_tx_with_tx_key only leaves an output equal
+      // to change_dts unlocked, so our real change would get sd.unlock_time.
+      THROW_WALLET_EXCEPTION_IF(!change_matches_an_output(sd), error::wallet_internal_error,
+          "Refusing to sign: the claimed change does not match any output of the transaction");
     }
+    THROW_WALLET_EXCEPTION_IF(sd.unlock_time != 0 && !allow_locked, error::wallet_internal_error,
+        "Refusing to sign: the transaction locks its outputs and this has not been approved. " + describe_output_lock(sd));
     LOG_PRINT_L1(" " << (n+1) << ": " << sd.sources.size() << " inputs, ring size " << sd.sources[0].outputs.size());
     signed_txes.ptx.push_back(pending_tx());
     tools::wallet2::pending_tx &ptx = signed_txes.ptx.back();
@@ -9128,11 +9194,11 @@ bool wallet2::sign_tx(unsigned_tx_set &exported_txs, std::vector<wallet2::pendin
   return true;
 }
 //----------------------------------------------------------------------------------------------------
-bool wallet2::sign_tx(unsigned_tx_set& exported_txs, const fs::path& signed_filename, std::vector<wallet2::pending_tx>& txs, bool export_raw)
+bool wallet2::sign_tx(unsigned_tx_set& exported_txs, const fs::path& signed_filename, std::vector<wallet2::pending_tx>& txs, bool export_raw, bool allow_locked)
 {
   // sign the transactions
   signed_tx_set signed_txes;
-  std::string ciphertext = sign_tx_dump_to_str(exported_txs, txs, signed_txes);
+  std::string ciphertext = sign_tx_dump_to_str(exported_txs, txs, signed_txes, allow_locked);
   if (ciphertext.empty())
   {
     LOG_PRINT_L0("Failed to sign unsigned_tx_set");
@@ -9163,10 +9229,10 @@ bool wallet2::sign_tx(unsigned_tx_set& exported_txs, const fs::path& signed_file
   return true;
 }
 //----------------------------------------------------------------------------------------------------
-std::string wallet2::sign_tx_dump_to_str(unsigned_tx_set &exported_txs, std::vector<wallet2::pending_tx> &ptx, signed_tx_set &signed_txes)
+std::string wallet2::sign_tx_dump_to_str(unsigned_tx_set &exported_txs, std::vector<wallet2::pending_tx> &ptx, signed_tx_set &signed_txes, bool allow_locked)
 {
   // sign the transactions
-  bool r = sign_tx(exported_txs, ptx, signed_txes);
+  bool r = sign_tx(exported_txs, ptx, signed_txes, allow_locked);
   if (!r)
   {
     LOG_PRINT_L0("Failed to sign unsigned_tx_set");
@@ -9458,7 +9524,7 @@ bool wallet2::load_multisig_tx_from_file(const fs::path& filename, multisig_tx_s
   return true;
 }
 //----------------------------------------------------------------------------------------------------
-bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs, std::vector<crypto::hash> &txids)
+bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs, std::vector<crypto::hash> &txids, bool allow_locked)
 {
   THROW_WALLET_EXCEPTION_IF(exported_txs.m_ptx.empty(), error::wallet_internal_error, "No tx found");
 
@@ -9475,6 +9541,17 @@ bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs, std::vector<crypto
     for (const auto& sig : ptx.multisig_sigs)
       THROW_WALLET_EXCEPTION_IF(sig.used_L.count(rct::identity()), error::wallet_internal_error,
           "Multisig transaction asks for a zero nonce (identity point in used_L); refusing to sign");
+
+  // The proposer chose unlock_time and the change claim; see sign_tx. The transaction is rebuilt from
+  // ptx.change_dts, while co-signers are shown the one in construction_data: they must agree.
+  for (const auto& ptx : exported_txs.m_ptx)
+  {
+    const auto& cd = ptx.construction_data;
+    THROW_WALLET_EXCEPTION_IF(!(ptx.change_dts == cd.change_dts) || (cd.change_dts.amount > 0 && !change_matches_an_output(cd)),
+        error::wallet_internal_error, "Refusing to sign: the claimed change does not match any output of the transaction");
+    THROW_WALLET_EXCEPTION_IF(cd.unlock_time != 0 && !allow_locked, error::wallet_internal_error,
+        "Refusing to sign: the transaction locks its outputs and this has not been approved. " + describe_output_lock(cd));
+  }
 
   const crypto::public_key local_signer = get_multisig_signer_public_key();
 
@@ -9607,15 +9684,15 @@ bool wallet2::sign_multisig_tx(multisig_tx_set &exported_txs, std::vector<crypto
   return true;
 }
 //----------------------------------------------------------------------------------------------------
-bool wallet2::sign_multisig_tx_to_file(multisig_tx_set& exported_txs, const fs::path& filename, std::vector<crypto::hash>& txids)
+bool wallet2::sign_multisig_tx_to_file(multisig_tx_set& exported_txs, const fs::path& filename, std::vector<crypto::hash>& txids, bool allow_locked)
 {
-  bool r = sign_multisig_tx(exported_txs, txids);
+  bool r = sign_multisig_tx(exported_txs, txids, allow_locked);
   if (!r)
     return false;
   return save_multisig_tx(exported_txs, filename);
 }
 //----------------------------------------------------------------------------------------------------
-bool wallet2::sign_multisig_tx_from_file(const fs::path& filename, std::vector<crypto::hash> &txids, std::function<bool(const multisig_tx_set&)> accept_func)
+bool wallet2::sign_multisig_tx_from_file(const fs::path& filename, std::vector<crypto::hash> &txids, std::function<bool(const multisig_tx_set&)> accept_func, bool allow_locked)
 {
   multisig_tx_set exported_txs;
   if(!load_multisig_tx_from_file(filename, exported_txs))
@@ -9626,7 +9703,7 @@ bool wallet2::sign_multisig_tx_from_file(const fs::path& filename, std::vector<c
     LOG_PRINT_L1("Transactions rejected by callback");
     return false;
   }
-  return sign_multisig_tx_to_file(exported_txs, filename, txids);
+  return sign_multisig_tx_to_file(exported_txs, filename, txids, allow_locked);
 }
 //----------------------------------------------------------------------------------------------------
 uint64_t wallet2::get_fee_percent(uint32_t priority, txtype type) const

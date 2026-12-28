@@ -1657,7 +1657,7 @@ bool simple_wallet::sign_multisig_main(const std::vector<std::string> &args, boo
       bool r = m_wallet->load_multisig_tx(args[0], exported_txs, [&](const tools::wallet2::multisig_tx_set &tx){ signers = tx.m_signers.size(); return accept_loaded_tx(tx); });
       if (r)
       {
-        r = m_wallet->sign_multisig_tx(exported_txs, txids);
+        r = m_wallet->sign_multisig_tx(exported_txs, txids, true /*allow_locked: shown by accept_loaded_tx*/);
       }
       if (r)
       {
@@ -1685,7 +1685,7 @@ bool simple_wallet::sign_multisig_main(const std::vector<std::string> &args, boo
     }
     else
     {
-      bool r = m_wallet->sign_multisig_tx_from_file(filename, txids, [&](const tools::wallet2::multisig_tx_set &tx){ signers = tx.m_signers.size(); return accept_loaded_tx(tx); });
+      bool r = m_wallet->sign_multisig_tx_from_file(filename, txids, [&](const tools::wallet2::multisig_tx_set &tx){ signers = tx.m_signers.size(); return accept_loaded_tx(tx); }, true /*allow_locked: shown by accept_loaded_tx*/);
       if (!r)
       {
         fail_msg_writer() << tr("Failed to sign multisig transaction");
@@ -9450,6 +9450,7 @@ bool simple_wallet::accept_loaded_tx(const std::function<size_t()> get_num_txes,
   // transfer cannot be presented to the signer as a plain fee-only transfer.
   std::set<std::string> tx_operations;
   std::string token_operation_lines;
+  std::string lock_lines;
   for (size_t n = 0; n < get_num_txes(); ++n)
   {
     const wallet::tx_construction_data &cd = get_tx(n);
@@ -9469,6 +9470,11 @@ bool simple_wallet::accept_loaded_tx(const std::function<size_t()> get_num_txes,
       for (const auto& line : m_wallet->describe_token_operation(token_op))
         token_operation_lines += (boost::format(tr("Transaction %lu: %s\n")) % (unsigned long)(n + 1) % line).str();
     }
+
+    // the preparing wallet chose the unlock time: answering yes to the prompt is what approves it
+    // (allow_locked in the signing calls)
+    if (const std::string lock = m_wallet->describe_output_lock(cd); !lock.empty())
+      lock_lines += (boost::format(tr("Transaction %lu: %s\n")) % (unsigned long)(n + 1) % lock).str();
 
     std::vector<tx_extra_field> tx_extra_fields;
     bool has_encrypted_payment_id = false;
@@ -9680,6 +9686,8 @@ bool simple_wallet::accept_loaded_tx(const std::function<size_t()> get_num_txes,
   std::string prompt_str = (boost::format(tr("Loaded %lu transactions (operation: %s), for %s, fee %s, %s, %s, with min ring size %lu, %s. %sIs this okay?")) % (unsigned long)get_num_txes() % operation_string % total_amounts_str % print_money(fee) % dest_string % change_string % (unsigned long)min_ring_size % payment_id_string % extra_message).str();
   if (!token_operation_lines.empty())
     prompt_str = token_operation_lines + prompt_str;
+  if (!lock_lines.empty())
+    prompt_str = lock_lines + prompt_str;
   return command_line::is_yes(input_line(prompt_str, true));
 }
 //----------------------------------------------------------------------------------------------------
@@ -9730,7 +9738,7 @@ bool simple_wallet::sign_transfer(const std::vector<std::string> &args_)
   std::vector<tools::wallet2::pending_tx> ptx;
   try
   {
-    bool r = m_wallet->sign_tx("unsigned_beldex_tx", "signed_beldex_tx", ptx, [&](const tools::wallet2::unsigned_tx_set &tx){ return accept_loaded_tx(tx); }, export_raw);
+    bool r = m_wallet->sign_tx("unsigned_beldex_tx", "signed_beldex_tx", ptx, [&](const tools::wallet2::unsigned_tx_set &tx){ return accept_loaded_tx(tx); }, export_raw, true /*allow_locked: shown by accept_loaded_tx*/);
     if (!r)
     {
       fail_msg_writer() << tr("Failed to sign transaction");

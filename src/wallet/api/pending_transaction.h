@@ -59,7 +59,7 @@ public:
     // TODO: continue with interface;
 
     std::string multisigSignData() override;
-    void signMultisigTx() override;
+    void signMultisigTx(bool allowLocked = false) override;
     std::vector<std::string> signersKeys() const override;
 
 private:

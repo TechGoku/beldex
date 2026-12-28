@@ -259,7 +259,7 @@ std::string PendingTransactionImpl::multisigSignData() {
 }
 
 EXPORT
-void PendingTransactionImpl::signMultisigTx() {
+void PendingTransactionImpl::signMultisigTx(bool allowLocked) {
     try {
         std::vector<crypto::hash> ignore;
 
@@ -267,7 +267,7 @@ void PendingTransactionImpl::signMultisigTx() {
         txSet.m_ptx = m_pending_tx;
         txSet.m_signers = m_signers;
 
-        if (!m_wallet.wallet()->sign_multisig_tx(txSet, ignore)) {
+        if (!m_wallet.wallet()->sign_multisig_tx(txSet, ignore, allowLocked)) {
             throw std::runtime_error("couldn't sign multisig transaction");
         }
 

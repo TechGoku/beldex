@@ -52,7 +52,7 @@ public:
     std::vector<std::string> recipientAddress() const override;
     uint64_t txCount() const override;
     // sign txs and save to file
-    bool sign(std::string_view signedFileName) override;
+    bool sign(std::string_view signedFileName, bool allowLocked = false) override;
     std::string confirmationMessage() const override {return m_confirmationMessage;}
     uint64_t minMixinCount() const override;
 

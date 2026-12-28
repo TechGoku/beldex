@@ -1406,7 +1406,7 @@ namespace tools
     std::vector<wallet::pending_tx> ptxs;
     {
       wallet::signed_tx_set signed_txs;
-      std::string ciphertext = m_wallet->sign_tx_dump_to_str(exported_txs, ptxs, signed_txs);
+      std::string ciphertext = m_wallet->sign_tx_dump_to_str(exported_txs, ptxs, signed_txs, req.allow_locked);
       if (ciphertext.empty())
         throw wallet_rpc_error{error_code::SIGN_UNSIGNED, "Failed to sign unsigned tx"};
 
@@ -3352,7 +3352,7 @@ namespace {
     std::vector<crypto::hash> txids;
     try
     {
-      bool r = m_wallet->sign_multisig_tx(txs, txids);
+      bool r = m_wallet->sign_multisig_tx(txs, txids, req.allow_locked);
       if (!r)
         throw wallet_rpc_error{error_code::MULTISIG_SIGNATURE, "Failed to sign multisig tx"};
     }

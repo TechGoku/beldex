@@ -110,7 +110,12 @@ struct PendingTransaction
      *              pendingTransaction->commit();
      */
     virtual std::string multisigSignData() = 0;
-    virtual void signMultisigTx() = 0;
+    /**
+     * @brief signMultisigTx
+     * @param allowLocked - sign even if the initiator gave the transaction a non-zero unlock time.
+     *                      Without it such a transaction is refused, and status() describes the lock.
+     */
+    virtual void signMultisigTx(bool allowLocked = false) = 0;
     /**
      * @brief signersKeys
      * @return vector of base58-encoded signers' public keys
@@ -158,9 +163,12 @@ struct UnsignedTransaction
    /*!
     * @brief sign - Sign txs and saves to file
     * @param signedFileName - utf8 filename to write to
+    * @param allowLocked - sign even if a transaction has a non-zero unlock time. Set it only once the
+    *                      user has approved the lock, which confirmationMessage() describes; without
+    *                      it such a transaction is refused.
     * return - true on success
     */
-    virtual bool sign(std::string_view signedFileName) = 0;
+    virtual bool sign(std::string_view signedFileName, bool allowLocked = false) = 0;
 };
 
 /**
