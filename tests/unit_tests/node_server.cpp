@@ -63,6 +63,7 @@ public:
   std::pair<std::vector<std::shared_ptr<cryptonote::flash_tx>>, std::unordered_set<crypto::hash>> parse_incoming_flashes(const std::vector<cryptonote::serializable_flash_metadata> &flashes) { return {}; }
   int add_flashes(const std::vector<std::shared_ptr<cryptonote::flash_tx>> &flashes) { return 0; }
   bool handle_incoming_block(const cryptonote::blobdata& block_blob, const cryptonote::block *block, cryptonote::block_verification_context& bvc, cryptonote::checkpoint_t const *checkpoint, bool update_miner_blocktemplate = true) { return true; }
+  bool handle_incoming_block(const cryptonote::blobdata& block_blob, const cryptonote::block *block, cryptonote::block_verification_context& bvc, cryptonote::checkpoint_t const *checkpoint, cryptonote::pool_supplement& extra_block_txs, bool update_miner_blocktemplate = true) { return true; }
   int uptime_proofs_seen = 0;
   int btencoded_uptime_proofs_seen = 0;
   bool handle_uptime_proof(const cryptonote::NOTIFY_UPTIME_PROOF::request &proof, bool &my_uptime_proof_confirmation) { ++uptime_proofs_seen; return false; }

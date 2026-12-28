@@ -1196,7 +1196,7 @@ cryptonote::hf beldex_chain_generator::get_hf_version_at(uint64_t height) const 
     cur_hf_ver = hard_forks_[i].version;
   }
 
-  assert(cur_hf_ver != 0);
+  assert(cur_hf_ver != cryptonote::hf::none);
   return cur_hf_ver;
 }
 

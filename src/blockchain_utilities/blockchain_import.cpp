@@ -43,6 +43,7 @@
 #include "serialization/binary_utils.h"
 #include "cryptonote_core/cryptonote_core.h"
 #include "cryptonote_core/token_history_utils.h"
+#include "cryptonote_protocol/block_entry_utils.h"
 #include "cryptonote_core/uptime_proof.h"
 #include "common/hex.h"
 
@@ -169,25 +170,24 @@ int check_flush(cryptonote::core &core, std::vector<block_complete_entry> &block
   size_t blockidx = 0;
   for(const block_complete_entry& block_entry: blocks)
   {
-    // process transactions
-    for(auto& tx_blob: block_entry.txs)
+    // process transactions: carried with the block, not through the pool
+    pool_supplement block_txs;
+    const bool supplement_ok = pblocks.empty()
+        ? make_full_pool_supplement_from_block_entry(block_entry, block_txs)
+        : make_full_pool_supplement_from_block_entry(block_entry, pblocks[blockidx], block_txs);
+    if (!supplement_ok)
     {
-      tx_verification_context tvc{};
-      core.handle_incoming_tx(tx_blob, tvc, tx_pool_options::from_block());
-      if(tvc.m_verifivation_failed)
-      {
-        MERROR("transaction verification failed, tx_id = "
-            << tools::type_to_hex(get_blob_hash(tx_blob)));
-        core.cleanup_handle_incoming_blocks();
-        return 1;
-      }
+      MERROR("transaction parsing failed for one or more txs of block "
+          << tools::type_to_hex(get_blob_hash(block_entry.block)));
+      core.cleanup_handle_incoming_blocks();
+      return 1;
     }
 
     // process block
 
     block_verification_context bvc{};
 
-    core.handle_incoming_block(block_entry.block, pblocks.empty() ? NULL : &pblocks[blockidx++], bvc, nullptr /*checkpoint*/, false); // <--- process block
+    core.handle_incoming_block(block_entry.block, pblocks.empty() ? NULL : &pblocks[blockidx++], bvc, nullptr /*checkpoint*/, block_txs, false); // <--- process block
 
     if(bvc.m_verifivation_failed)
     {

@@ -66,6 +66,7 @@ using io_service = io_context;
 #include "cryptonote_basic/difficulty.h"
 #include "cryptonote_tx_utils.h"
 #include "cryptonote_basic/verification_context.h"
+#include "cryptonote_core/tx_verification_utils.h"
 #include "crypto/hash.h"
 #include "checkpoints/checkpoints.h"
 #include "blockchain_db/blockchain_db.h"
@@ -345,10 +346,13 @@ namespace cryptonote
      * @param bl the block to be added
      * @param bvc metadata about the block addition's success/failure
      * @param checkpoint optional checkpoint if there is one associated with the block
+     * @param extra_block_txs transactions delivered with the block, read when the pool lacks one;
+     * consumed on success
      *
      * @return true on successful addition to the blockchain, else false
      */
     bool add_new_block(const block& bl, block_verification_context& bvc, checkpoint_t const *checkpoint);
+    bool add_new_block(const block& bl, block_verification_context& bvc, checkpoint_t const *checkpoint, pool_supplement& extra_block_txs);
 
     /**
      * @brief clears the blockchain and starts a new one
@@ -1286,11 +1290,12 @@ namespace cryptonote
      * @param bl the block to be added
      * @param id the hash of the block
      * @param bvc metadata concerning the block's validity
+     * @param extra_block_txs transactions delivered with the block, read when the pool lacks one
      * @param notify if set to true, fires post-add hooks on success
      *
      * @return true if the block was added successfully, otherwise false
      */
-    bool handle_block_to_main_chain(const block& bl, const crypto::hash& id, block_verification_context& bvc, checkpoint_t const *checkpoint, bool notify = true);
+    bool handle_block_to_main_chain(const block& bl, const crypto::hash& id, block_verification_context& bvc, checkpoint_t const *checkpoint, pool_supplement& extra_block_txs, bool notify = true);
 
     /**
      * @brief validate and add a new block to an alternate blockchain
@@ -1302,10 +1307,12 @@ namespace cryptonote
      * @param b the block to be added
      * @param id the hash of the block
      * @param bvc metadata concerning the block's validity
+     * @param extra_block_txs transactions delivered with the block; they enter the pool once the
+     * block has passed its checks
      *
      * @return true if the block was added successfully, otherwise false
      */
-    bool handle_alternative_block(const block& b, const crypto::hash& id, block_verification_context& bvc, checkpoint_t const *checkpoint);
+    bool handle_alternative_block(const block& b, const crypto::hash& id, block_verification_context& bvc, checkpoint_t const *checkpoint, pool_supplement& extra_block_txs);
 
     /**
      * @brief builds a list of blocks connecting a block to the main chain
@@ -1487,7 +1494,12 @@ namespace cryptonote
      */
     bool update_next_cumulative_weight_limit(uint64_t *long_term_effective_median_block_weight = NULL);
 
-    void return_tx_to_pool(std::vector<std::pair<transaction, blobdata>> &txs);
+    /**
+     * @brief put back the transactions a failed block took from the pool
+     *
+     * @param found_in_pool per tx, whether it was taken from the pool; the others are not added
+     */
+    void return_tx_to_pool(std::vector<std::pair<transaction, blobdata>> &txs, const std::vector<bool> &found_in_pool);
 
     /**
      * @brief make sure a transaction isn't attempting a double-spend

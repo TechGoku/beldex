@@ -2284,7 +2284,8 @@ namespace cryptonote
         MERROR("Block found, but failed to prepare to add");
         return false;
       }
-      add_new_block(b, bvc, nullptr /*checkpoint*/);
+      pool_supplement no_extra_txs; // a mined block's txs are in the pool
+      add_new_block(b, bvc, nullptr /*checkpoint*/, no_extra_txs);
       cleanup_handle_incoming_blocks(true);
       m_miner.on_block_chain_update();
     }
@@ -2328,9 +2329,9 @@ namespace cryptonote
     m_blockchain_storage.safesyncmode(onoff);
   }
   //-----------------------------------------------------------------------------------------------
-  bool core::add_new_block(const block& b, block_verification_context& bvc, checkpoint_t const *checkpoint)
+  bool core::add_new_block(const block& b, block_verification_context& bvc, checkpoint_t const *checkpoint, pool_supplement& extra_block_txs)
   {
-    bool result = m_blockchain_storage.add_new_block(b, bvc, checkpoint);
+    bool result = m_blockchain_storage.add_new_block(b, bvc, checkpoint, extra_block_txs);
     if (result)
       relay_master_node_votes(); // NOTE: nop if synchronising due to not accepting votes whilst syncing
     return result;
@@ -2362,6 +2363,12 @@ namespace cryptonote
   //-----------------------------------------------------------------------------------------------
   bool core::handle_incoming_block(const blobdata& block_blob, const block *b, block_verification_context& bvc, checkpoint_t *checkpoint, bool update_miner_blocktemplate)
   {
+    pool_supplement no_extra_txs;
+    return handle_incoming_block(block_blob, b, bvc, checkpoint, no_extra_txs, update_miner_blocktemplate);
+  }
+  //-----------------------------------------------------------------------------------------------
+  bool core::handle_incoming_block(const blobdata& block_blob, const block *b, block_verification_context& bvc, checkpoint_t *checkpoint, pool_supplement& extra_block_txs, bool update_miner_blocktemplate)
+  {
     TRY_ENTRY();
     bvc = {};
 
@@ -2389,7 +2396,7 @@ namespace cryptonote
       b = &lb;
     }
 
-    add_new_block(*b, bvc, checkpoint);
+    add_new_block(*b, bvc, checkpoint, extra_block_txs);
     if(update_miner_blocktemplate && bvc.m_added_to_main_chain)
        m_miner.on_block_chain_update();
     return true;

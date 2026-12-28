@@ -48,6 +48,7 @@
 #include "cryptonote_basic/verification_context.h"
 #include "cryptonote_core/cryptonote_core.h"
 #include "cryptonote_core/tx_pool.h"
+#include "cryptonote_protocol/block_entry_utils.h"
 #include "epee/net/network_throttle-detail.hpp"
 #include "common/pruning.h"
 #include "common/random.h"
@@ -643,41 +644,45 @@ namespace cryptonote
       // Instead of requesting missing transactions by hash like BTC,
       // we do it by index (thanks to a suggestion from moneromooo) because
       // we're way cooler .. and also because they're smaller than hashes.
-      //
-      // Also, remember to pepper some whitespace changes around to bother
-      // moneromooo ... only because I <3 him.
       std::vector<uint64_t> need_tx_indices;
 
-      crypto::hash tx_hash;
-
-      for(auto& tx_blob: arg.b.txs)
+      // only the block's own txs may be carried
+      const std::unordered_set<crypto::hash> blk_txids(new_block.tx_hashes.begin(), new_block.tx_hashes.end());
+      if (blk_txids.size() != new_block.tx_hashes.size())
       {
-        // Fresh object per blob so no state carries over between transactions.
-        transaction tx;
-        if(parse_and_validate_tx_from_blob(tx_blob, tx))
-        {
-          try
-          {
-            if(!get_transaction_hash(tx, tx_hash))
-            {
-              LOG_PRINT_CCONTEXT_L1
-              (
-                  "NOTIFY_NEW_FLUFFY_BLOCK: get_transaction_hash failed"
-                  << ", dropping connection"
-              );
+        LOG_ERROR_CCONTEXT("NOTIFY_NEW_FLUFFY_BLOCK: block has duplicate transaction hashes, dropping connection");
+        drop_connection(context, false, false);
+        m_core.resume_mine();
+        return 1;
+      }
 
-              drop_connection(context, false, false);
-              m_core.resume_mine();
-              return 1;
-            }
-          }
-          catch(...)
+      // carried txs stay out of the pool until the block is accepted
+      pool_supplement extra_block_txs;
+      if (!make_pool_supplement_from_block_entry(arg.b.txs, blk_txids, extra_block_txs))
+      {
+        LOG_ERROR_CCONTEXT("NOTIFY_NEW_FLUFFY_BLOCK: a carried transaction failed to parse or is not in the block, dropping connection");
+        drop_connection(context, false, false);
+        m_core.resume_mine();
+        return 1;
+      }
+
+      // hijacking m_requested objects in connection context to patch up
+      // a possible DOS vector pointed out by @monero-moo where peers keep
+      // sending (0...n-1) transactions.
+      // If requested objects is not empty, then we must have asked for
+      // some missing transacionts, make sure that they're all there.
+      if(!context.m_requested_objects.empty())
+      {
+        for (const auto& [tx_hash, tx_and_blob] : extra_block_txs)
+        {
+          auto req_tx_it = context.m_requested_objects.find(tx_hash);
+          if(req_tx_it == context.m_requested_objects.end())
           {
-            LOG_PRINT_CCONTEXT_L1
+            LOG_ERROR_CCONTEXT
             (
-                "NOTIFY_NEW_FLUFFY_BLOCK: get_transaction_hash failed"
-                << ", exception thrown"
-                << ", dropping connection"
+              "Peer sent wrong transaction (NOTIFY_NEW_FLUFFY_BLOCK): "
+              << "transaction with id = " << tx_hash << " wasn't requested, "
+              << "dropping connection"
             );
 
             drop_connection(context, false, false);
@@ -685,67 +690,7 @@ namespace cryptonote
             return 1;
           }
 
-          // hijacking m_requested objects in connection context to patch up
-          // a possible DOS vector pointed out by @monero-moo where peers keep
-          // sending (0...n-1) transactions.
-          // If requested objects is not empty, then we must have asked for
-          // some missing transacionts, make sure that they're all there.
-          //
-          // Can I safely re-use this field? I think so, but someone check me!
-          if(!context.m_requested_objects.empty())
-          {
-            auto req_tx_it = context.m_requested_objects.find(tx_hash);
-            if(req_tx_it == context.m_requested_objects.end())
-            {
-              LOG_ERROR_CCONTEXT
-              (
-                "Peer sent wrong transaction (NOTIFY_NEW_FLUFFY_BLOCK): "
-                << "transaction with id = " << tx_hash << " wasn't requested, "
-                << "dropping connection"
-              );
-
-              drop_connection(context, false, false);
-              m_core.resume_mine();
-              return 1;
-            }
-
-            context.m_requested_objects.erase(req_tx_it);
-          }
-
-          // we might already have the tx that the peer
-          // sent in our pool, so don't verify again..
-          if(!m_core.get_pool().have_tx(tx_hash))
-          {
-            MDEBUG("Incoming tx " << tx_hash << " not in pool, adding");
-            cryptonote::tx_verification_context tvc{};
-            if(!m_core.handle_incoming_tx(tx_blob, tvc, tx_pool_options::from_block()) || tvc.m_verifivation_failed)
-            {
-              LOG_PRINT_CCONTEXT_L1("Block verification failed: transaction verification failed, dropping connection");
-              drop_connection(context, false, false);
-              m_core.resume_mine();
-              return 1;
-            }
-
-            //
-            // future todo:
-            // tx should only not be added to pool if verification failed, but
-            // maybe in the future could not be added for other reasons
-            // according to monero-moo so keep track of these separately ..
-            //
-          }
-        }
-        else
-        {
-          LOG_ERROR_CCONTEXT
-          (
-            "sent wrong tx: failed to parse and validate transaction: "
-            << oxenc::to_hex(tx_blob)
-            << ", dropping connection"
-          );
-
-          drop_connection(context, false, false);
-          m_core.resume_mine();
-          return 1;
+          context.m_requested_objects.erase(req_tx_it);
         }
       }
 
@@ -775,6 +720,10 @@ namespace cryptonote
         if(m_core.get_pool().get_transaction(tx_hash, txblob))
         {
           have_tx.push_back(txblob);
+        }
+        else if (auto extra_it = extra_block_txs.find(tx_hash); extra_it != extra_block_txs.end())
+        {
+          have_tx.push_back(extra_it->second.second);
         }
         else
         {
@@ -841,7 +790,7 @@ namespace cryptonote
         }
 
         block_verification_context bvc{};
-        m_core.handle_incoming_block(arg.b.block, pblocks.empty() ? NULL : &pblocks[0], bvc, nullptr /*checkpoint*/); // got block from handle_notify_new_block
+        m_core.handle_incoming_block(arg.b.block, pblocks.empty() ? NULL : &pblocks[0], bvc, nullptr /*checkpoint*/, extra_block_txs); // got block from handle_notify_new_block
         if (!m_core.cleanup_handle_incoming_blocks(true))
         {
           LOG_PRINT_CCONTEXT_L0("Failure in cleanup_handle_incoming_blocks");
@@ -1619,25 +1568,22 @@ namespace cryptonote
               // process transactions
               auto transactions_process_start = std::chrono::steady_clock::now();
               num_txs += block_entry.txs.size();
-              auto parsed_txs = m_core.handle_incoming_txs(block_entry.txs, tx_pool_options::from_block());
-
-              for (size_t i = 0; i < parsed_txs.size(); ++i)
+              // the block's txs stay out of the pool until the block is accepted
+              pool_supplement block_txs;
+              const bool supplement_ok = pblocks.empty()
+                  ? make_full_pool_supplement_from_block_entry(block_entry, block_txs)
+                  : make_full_pool_supplement_from_block_entry(block_entry, pblocks[blockidx], block_txs);
+              if (!supplement_ok)
               {
-                if (parsed_txs[i].tvc.m_verifivation_failed)
-                {
-                  if (!m_p2p->for_connection(span_connection_id, [&](cryptonote_connection_context& context, nodetool::peerid_type peer_id) -> bool{
-                    cryptonote::transaction tx;
-                    parse_and_validate_tx_from_blob(block_entry.txs[i], tx); // must succeed if we got here
-                    LOG_ERROR_CCONTEXT("transaction verification failed on NOTIFY_RESPONSE_GET_BLOCKS, tx_id = "
-                        << tools::type_to_hex(cryptonote::get_transaction_hash(tx)) << ", dropping connection");
-                    drop_connection(context, false, true);
-                    return 1;
-                  }))
-                    LOG_ERROR_CCONTEXT("span connection id not found");
-
-                  remove_spans = true;
+                if (!m_p2p->for_connection(span_connection_id, [&](cryptonote_connection_context& context, nodetool::peerid_type peer_id) -> bool{
+                  LOG_ERROR_CCONTEXT("transaction parsing failed for one or more txs in NOTIFY_RESPONSE_GET_BLOCKS, dropping connection");
+                  drop_connection(context, false, true);
                   return 1;
-                }
+                }))
+                  LOG_ERROR_CCONTEXT("span connection id not found");
+
+                remove_spans = true;
+                return 1;
               }
               transactions_process_time_full += std::chrono::steady_clock::now() - transactions_process_start;
 
@@ -1666,7 +1612,7 @@ namespace cryptonote
               auto block_process_start = std::chrono::steady_clock::now();
               block_verification_context bvc{};
 
-              m_core.handle_incoming_block(block_entry.block, pblocks.empty() ? NULL : &pblocks[blockidx], bvc, checkpoint, false); // <--- process block
+              m_core.handle_incoming_block(block_entry.block, pblocks.empty() ? NULL : &pblocks[blockidx], bvc, checkpoint, block_txs, false); // <--- process block
 
               if (bvc.m_verifivation_failed || bvc.m_marked_as_orphaned)
               {

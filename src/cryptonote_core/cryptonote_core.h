@@ -356,6 +356,14 @@ namespace cryptonote
      bool handle_incoming_block(const blobdata& block_blob, const block *b, block_verification_context& bvc, checkpoint_t *checkpoint, bool update_miner_blocktemplate = true);
 
      /**
+      * @brief handles an incoming block delivered with transactions
+      *
+      * @param extra_block_txs transactions delivered with the block; they stay out of the pool
+      * and are dropped if the block is rejected
+      */
+     bool handle_incoming_block(const blobdata& block_blob, const block *b, block_verification_context& bvc, checkpoint_t *checkpoint, pool_supplement& extra_block_txs, bool update_miner_blocktemplate = true);
+
+     /**
       * @copydoc Blockchain::prepare_handle_incoming_blocks
       *
       * @note see Blockchain::prepare_handle_incoming_blocks
@@ -1070,7 +1078,7 @@ namespace cryptonote
       *
       * @note see Blockchain::add_new_block
       */
-     bool add_new_block(const block& b, block_verification_context& bvc, checkpoint_t const *checkpoint);
+     bool add_new_block(const block& b, block_verification_context& bvc, checkpoint_t const *checkpoint, pool_supplement& extra_block_txs);
 
      /**
       * @brief validates some simple properties of a transaction

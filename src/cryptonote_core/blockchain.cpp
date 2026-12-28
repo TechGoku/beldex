@@ -1179,7 +1179,8 @@ bool Blockchain::rollback_blockchain_switching(const std::list<block_and_checkpo
   for (auto& entry : original_chain)
   {
     block_verification_context bvc{};
-    bool r = handle_block_to_main_chain(entry.block, cryptonote::get_block_hash(entry.block), bvc, entry.checkpointed ? &entry.checkpoint : nullptr, false);
+    pool_supplement no_extra_txs; // popped txs are back in the pool
+    bool r = handle_block_to_main_chain(entry.block, cryptonote::get_block_hash(entry.block), bvc, entry.checkpointed ? &entry.checkpoint : nullptr, no_extra_txs, false);
     CHECK_AND_ASSERT_MES(r && bvc.m_added_to_main_chain, false, "PANIC! failed to add (again) block while chain switching during the rollback!");
   }
 
@@ -1242,7 +1243,8 @@ bool Blockchain::switch_to_alternative_blockchain(const std::list<block_extended
     block_verification_context bvc{};
 
     // add block to main chain
-    bool r = handle_block_to_main_chain(bei.bl, cryptonote::get_block_hash(bei.bl), bvc, bei.checkpointed ? &bei.checkpoint : nullptr, false);
+    pool_supplement no_extra_txs; // alt chain txs are in the pool
+    bool r = handle_block_to_main_chain(bei.bl, cryptonote::get_block_hash(bei.bl), bvc, bei.checkpointed ? &bei.checkpoint : nullptr, no_extra_txs, false);
 
     // if adding block to main chain failed, rollback to previous state and
     // return false
@@ -1275,7 +1277,8 @@ bool Blockchain::switch_to_alternative_blockchain(const std::list<block_extended
     for (auto &old_ch_ent : disconnected_chain)
     {
       block_verification_context bvc{};
-      bool r = handle_alternative_block(old_ch_ent.block, cryptonote::get_block_hash(old_ch_ent.block), bvc, old_ch_ent.checkpointed ? &old_ch_ent.checkpoint : nullptr);
+      pool_supplement no_extra_txs; // popped txs are back in the pool
+      bool r = handle_alternative_block(old_ch_ent.block, cryptonote::get_block_hash(old_ch_ent.block), bvc, old_ch_ent.checkpointed ? &old_ch_ent.checkpoint : nullptr, no_extra_txs);
       if (!r)
       {
         MERROR("Failed to push ex-main chain blocks to alternative chain ");
@@ -2071,7 +2074,7 @@ bool Blockchain::build_alt_chain(const crypto::hash &prev_id,
 // if that chain is long enough to become the main chain and re-org accordingly
 // if so.  If not, we need to hang on to the block in case it becomes part of
 // a long forked chain eventually.
-bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id, block_verification_context& bvc, checkpoint_t const *checkpoint)
+bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id, block_verification_context& bvc, checkpoint_t const *checkpoint, pool_supplement& extra_block_txs)
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
   std::unique_lock lock{*this};
@@ -2172,6 +2175,10 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
       if (get_txpool_tx_meta(txid, tx_meta))
       {
         alt_data.cumulative_weight += tx_meta.weight;
+      }
+      else if (auto extra_it = extra_block_txs.find(txid); extra_it != extra_block_txs.end())
+      {
+        alt_data.cumulative_weight += cryptonote::get_transaction_weight(extra_it->second.first, extra_it->second.second.size());
       }
       else if (m_db->get_pruned_tx_blob(txid, blob))
       {
@@ -2288,9 +2295,15 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
 
     // NOTE: Foreign blocks will not necessarily have TX's stored in the main-db
     // (because they are not part of the main chain) but instead sitting in the
-    // mempool.
+    // mempool, or delivered with the block.
     for (crypto::hash const &missed_tx : missed)
     {
+      if (auto extra_it = extra_block_txs.find(missed_tx); extra_it != extra_block_txs.end())
+      {
+        txs.push_back(extra_it->second.first);
+        continue;
+      }
+
       cryptonote::blobdata blob;
       if (!m_tx_pool.get_transaction(missed_tx, blob))
       {
@@ -2319,6 +2332,37 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
       return false;
       }
     }
+  }
+
+  // The block passed its checks: its carried txs enter the pool, since an alt chain that wins
+  // is applied from the pool.
+  if (!extra_block_txs.empty())
+  {
+    const hf alt_version = get_network_version(blk_height);
+    tx_verification_context tvc{};
+    if (!ver_non_input_consensus(extra_block_txs, tvc, alt_version, get_current_cumulative_block_weight_limit()))
+    {
+      MERROR_VER("Alternative block " << blk_height << " " << id << " carries a transaction that fails verification");
+      bvc.m_verifivation_failed = true;
+      return false;
+    }
+
+    for (auto& [txid, tx_and_blob] : extra_block_txs)
+    {
+      auto& [tx, blob] = tx_and_blob;
+      if (m_tx_pool.have_tx(txid) || m_db->tx_exists(txid))
+        continue;
+
+      tx_verification_context add_tvc{};
+      const size_t weight = get_transaction_weight(tx, blob.size());
+      if (!m_tx_pool.add_tx(tx, txid, blob, weight, add_tvc, tx_pool_options::from_block(), alt_version) || add_tvc.m_verifivation_failed)
+      {
+        MERROR_VER("Transaction " << txid << " delivered with alternative block " << blk_height << " " << id << " failed to enter the pool");
+        bvc.m_verifivation_failed = true;
+        return false;
+      }
+    }
+    extra_block_txs.clear();
   }
 
   bool const alt_chain_has_more_checkpoints  = (num_checkpoints_on_alt_chain > num_checkpoints_on_chain);
@@ -4772,11 +4816,15 @@ bool Blockchain::check_block_timestamp(const block& b, uint64_t& median_ts) cons
   return check_block_timestamp(std::move(timestamps), b, median_ts);
 }
 //------------------------------------------------------------------
-void Blockchain::return_tx_to_pool(std::vector<std::pair<transaction, blobdata>> &txs)
+void Blockchain::return_tx_to_pool(std::vector<std::pair<transaction, blobdata>> &txs, const std::vector<bool> &found_in_pool)
 {
   hf version = get_network_version();
-  for (auto& tx : txs)
+  for (size_t i = 0; i < txs.size(); ++i)
   {
+    // txs that came with the rejected block were never in the pool
+    if (i < found_in_pool.size() && !found_in_pool[i])
+      continue;
+    auto& tx = txs[i];
     cryptonote::tx_verification_context tvc{};
     // We assume that if they were in a block, the transactions are already
     // known to the network as a whole. However, if we had mined that block,
@@ -5011,7 +5059,7 @@ bool Blockchain::basic_block_checks(cryptonote::block const &blk, bool alt_block
 //      Needs to validate the block and acquire each transaction from the
 //      transaction mem_pool, then pass the block and transactions to
 //      m_db->add_block()
-bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash& id, block_verification_context& bvc, checkpoint_t const *checkpoint, bool notify)
+bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash& id, block_verification_context& bvc, checkpoint_t const *checkpoint, pool_supplement& extra_block_txs, bool notify)
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
 
@@ -5064,10 +5112,24 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
       miner.verify_pow_time += m_fake_pow_calc_time;
   }
 
+  // Non-input checks for the txs delivered with the block; inputs are checked below.
+  // Skipped where the block hashes are compiled in.
+  if (!extra_block_txs.empty() && !is_within_compiled_block_hash_area(chain_height))
+  {
+    tx_verification_context tvc{};
+    if (!ver_non_input_consensus(extra_block_txs, tvc, blk_hf, get_current_cumulative_block_weight_limit()))
+    {
+      MGINFO_RED("Block with id: " << id << " carries a transaction that fails verification");
+      bvc.m_verifivation_failed = true;
+      return false;
+    }
+  }
+
   size_t const coinbase_weight   = get_transaction_weight(bl.miner_tx);
   size_t cumulative_block_weight = coinbase_weight;
 
   std::vector<std::pair<transaction, blobdata>> txs;
+  std::vector<bool> txs_found_in_pool; // per tx: taken from the pool or delivered with the block
   std::unordered_map<crypto::token_id, token_consensus_state> pending_token_states;
   // Tokens that already have a register/mint/update operation in this block.
   std::unordered_set<crypto::token_id> exclusive_token_ops;
@@ -5084,9 +5146,10 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
 
   size_t tx_index = 0;
   // Iterate over the block's transaction hashes, grabbing each
-  // from the tx_pool and validating them.  Each is then added
+  // from the tx_pool (or from extra_block_txs) and validating them.  Each is then added
   // to txs.  Keys spent in each are added to <keys> by the double spend check.
   txs.reserve(bl.tx_hashes.size());
+  txs_found_in_pool.reserve(bl.tx_hashes.size());
   for (const crypto::hash& tx_id : bl.tx_hashes)
   {
     transaction tx_tmp;
@@ -5101,20 +5164,29 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
     {
       MGINFO_RED("Block with id: " << id << " attempting to add transaction already in blockchain with id: " << tx_id);
       bvc.m_verifivation_failed = true;
-      return_tx_to_pool(txs);
+      return_tx_to_pool(txs, txs_found_in_pool);
       return false;
     }
 
     auto bb = std::chrono::steady_clock::now();
     t_exists += bb - aa;
 
-    // get transaction with hash <tx_id> from tx_pool
-    if(!m_tx_pool.take_tx(tx_id, tx_tmp, txblob, tx_weight, fee, relayed, do_not_relay, double_spend_seen))
+    // get transaction with hash <tx_id> from the tx_pool, or from extra_block_txs
+    const bool found_in_pool = m_tx_pool.take_tx(tx_id, tx_tmp, txblob, tx_weight, fee, relayed, do_not_relay, double_spend_seen);
+    if (!found_in_pool)
     {
-      MGINFO_RED("Block with id: " << id  << " has at least one unknown transaction with id: " << tx_id);
-      bvc.m_verifivation_failed = true;
-      return_tx_to_pool(txs);
-      return false;
+      const auto extra_it = extra_block_txs.find(tx_id);
+      if (extra_it == extra_block_txs.end())
+      {
+        MGINFO_RED("Block with id: " << id  << " has at least one unknown transaction with id: " << tx_id);
+        bvc.m_verifivation_failed = true;
+        return_tx_to_pool(txs, txs_found_in_pool);
+        return false;
+      }
+      tx_tmp = std::move(extra_it->second.first);
+      txblob = std::move(extra_it->second.second);
+      tx_weight = get_transaction_weight(tx_tmp, txblob.size());
+      extra_block_txs.erase(extra_it);
     }
 
     auto dd = std::chrono::steady_clock::now();
@@ -5123,6 +5195,7 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
     // store the list of transactions all at once or return the ones we've
     // taken from the tx_pool back to it if the block fails verification.
     txs.push_back(std::make_pair(std::move(tx_tmp), std::move(txblob)));
+    txs_found_in_pool.push_back(found_in_pool);
     transaction &tx = txs.back().first;
 
     // FIXME: the storage should not be responsible for validation.
@@ -5157,26 +5230,11 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
         MGINFO_RED("tx_index " << tx_index << ", m_blocks_txs_check " << m_blocks_txs_check.size() << ":");
         for (const auto &h: m_blocks_txs_check) MERROR_VER("  " << h);
         bvc.m_verifivation_failed = true;
-        return_tx_to_pool(txs);
+        return_tx_to_pool(txs, txs_found_in_pool);
         return false;
       }
     }
-#if defined(PER_BLOCK_CHECKPOINT)
-    else
-    {
-      // ND: if fast_check is enabled for blocks, there is no need to check
-      // the transaction inputs, but do some sanity checks anyway.
-      if (tx_index >= m_blocks_txs_check.size() || memcmp(&m_blocks_txs_check[tx_index++], &tx_id, sizeof(tx_id)) != 0)
-      {
-        MERROR_VER("Block with id: " << id << " has at least one transaction (id: " << tx_id << ") with wrong inputs.");
-        add_block_as_invalid(bl);
-        MERROR_VER("Block with id " << id << " added as invalid because of wrong inputs in transactions");
-        bvc.m_verifivation_failed = true;
-        return_tx_to_pool(txs);
-        return false;
-      }
-    }
-#endif
+    // ND: if fast_check is enabled for blocks, there is no need to check the transaction inputs
     t_checktx += std::chrono::steady_clock::now() - cc;
 
     // Gather and validate token descriptor operations carried in tx.extra.
@@ -5188,7 +5246,7 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
         {
           MERROR_VER("Block with id: " << id << " rejected at tx " << tx_id << ": " << exclusivity_reason);
           bvc.m_verifivation_failed = true;
-          return_tx_to_pool(txs);
+          return_tx_to_pool(txs, txs_found_in_pool);
           return false;
         }
       }
@@ -5202,7 +5260,7 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
         {
           MERROR_VER("Invalid token descriptor operation in tx " << tx_id << ": " << op_validation_reason);
           bvc.m_verifivation_failed = true;
-          return_tx_to_pool(txs);
+          return_tx_to_pool(txs, txs_found_in_pool);
           return false;
         }
 
@@ -5210,7 +5268,7 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
         {
           MERROR_VER("Token operation found in tx type " << tx.type << " but only register_privacy_token, mint_token, update_token, burn_token are allowed");
           bvc.m_verifivation_failed = true;
-          return_tx_to_pool(txs);
+          return_tx_to_pool(txs, txs_found_in_pool);
           return false;
         }
 
@@ -5224,7 +5282,7 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
           {
             MERROR_VER("Failed to load existing token state for tx " << tx_id << ": " << load_reason);
             bvc.m_verifivation_failed = true;
-            return_tx_to_pool(txs);
+            return_tx_to_pool(txs, txs_found_in_pool);
             return false;
           }
         }
@@ -5234,7 +5292,7 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
         {
           MERROR_VER("Invalid token operation state transition in tx " << tx_id << ": " << state_reason);
           bvc.m_verifivation_failed = true;
-          return_tx_to_pool(txs);
+          return_tx_to_pool(txs, txs_found_in_pool);
           return false;
         }
 
@@ -5250,7 +5308,7 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
     {
       MGINFO_RED("Block with id: " << id << " has a transaction (id: " << tx_id << ") whose fee cannot be determined");
       bvc.m_verifivation_failed = true;
-      return_tx_to_pool(txs);
+      return_tx_to_pool(txs, txs_found_in_pool);
       return false;
     }
     fee_summary += fee;
@@ -5269,7 +5327,7 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
   {
     MGINFO_RED("Block " << (chain_height - 1) << " with id: " << id << " has incorrect miner transaction");
     bvc.m_verifivation_failed = true;
-    return_tx_to_pool(txs);
+    return_tx_to_pool(txs, txs_found_in_pool);
     return false;
   }
 
@@ -5306,7 +5364,7 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
       MGINFO_RED("Error adding block with hash: " << id << " to blockchain, what = " << e.what());
       m_batch_success = false;
       bvc.m_verifivation_failed = true;
-      return_tx_to_pool(txs);
+      return_tx_to_pool(txs, txs_found_in_pool);
       return false;
     }
     catch (const std::exception& e)
@@ -5315,7 +5373,7 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
       MGINFO_RED("Error adding block with hash: " << id << " to blockchain, what = " << e.what());
       m_batch_success = false;
       bvc.m_verifivation_failed = true;
-      return_tx_to_pool(txs);
+      return_tx_to_pool(txs, txs_found_in_pool);
       return false;
     }
   }
@@ -5576,6 +5634,12 @@ bool Blockchain::update_next_cumulative_weight_limit(uint64_t *long_term_effecti
 //------------------------------------------------------------------
 bool Blockchain::add_new_block(const block& bl, block_verification_context& bvc, checkpoint_t const *checkpoint)
 {
+  pool_supplement no_extra_txs;
+  return add_new_block(bl, bvc, checkpoint, no_extra_txs);
+}
+//------------------------------------------------------------------
+bool Blockchain::add_new_block(const block& bl, block_verification_context& bvc, checkpoint_t const *checkpoint, pool_supplement& extra_block_txs)
+{
 
   LOG_PRINT_L3("Blockchain::" << __func__);
   crypto::hash id = get_block_hash(bl);
@@ -5657,13 +5721,13 @@ bool Blockchain::add_new_block(const block& bl, block_verification_context& bvc,
   rtxn_guard.stop();
   if(bl.prev_id == get_tail_id()) //check that block refers to chain tail
   {
-    result = handle_block_to_main_chain(bl, id, bvc, checkpoint);
+    result = handle_block_to_main_chain(bl, id, bvc, checkpoint, extra_block_txs);
   }
   else
   {
     //chain switching or wrong block
     bvc.m_added_to_main_chain = false;
-    result = handle_alternative_block(bl, id, bvc, checkpoint);
+    result = handle_alternative_block(bl, id, bvc, checkpoint, extra_block_txs);
     m_blocks_txs_check.clear();
     //never relay alternative blocks
   }
