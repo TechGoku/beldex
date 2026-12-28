@@ -27,15 +27,17 @@ namespace
     }
 
     // An output record for a token output paying `amount` of `token_id` to
-    // this wallet's main address, built the way a sender builds it.
-    transfer_details token_record(uint64_t amount) const
+    // this wallet's subaddress `subaddr`, built the way a sender builds it.
+    transfer_details token_record(uint64_t amount, cryptonote::subaddress_index subaddr = {0, 0}) const
     {
-      const auto& address = w.get_account().get_keys().m_account_address;
+      const auto address = w.get_subaddress(subaddr);
       const size_t index = 0;
 
       crypto::public_key tx_pub;
       crypto::secret_key tx_sec;
       crypto::generate_keys(tx_pub, tx_sec);
+      if (!subaddr.is_zero())
+        tx_pub = rct::rct2pk(rct::scalarmultKey(rct::pk2rct(address.m_spend_public_key), rct::sk2rct(tx_sec)));
       crypto::key_derivation derivation;
       EXPECT_TRUE(crypto::generate_key_derivation(address.m_view_public_key, tx_sec, derivation));
 
@@ -63,7 +65,16 @@ namespace
       td.m_mask = mask;
       td.m_token_id = token_id;
       td.m_token_mask = r;
-      td.m_subaddr_index = {0, 0};
+      td.m_subaddr_index = subaddr;
+      return td;
+    }
+
+    // The same output as a native BDX record.
+    static transfer_details as_native(transfer_details td)
+    {
+      const auto stealth = var::get<cryptonote::tx_out_zyphora>(td.m_tx.vout[0].target).stealth_address;
+      td.m_tx.vout[0].target = cryptonote::txout_to_key{stealth};
+      td.m_token_id = crypto::null_tid;
       return td;
     }
 
@@ -124,14 +135,47 @@ namespace
 
   TEST_F(TokenColdImport, native_output_labelled_as_token_is_refused)
   {
-    auto td = token_record(1000);
-    const auto stealth = var::get<cryptonote::tx_out_zyphora>(td.m_tx.vout[0].target).stealth_address;
-    td.m_tx.vout[0].target = cryptonote::txout_to_key{stealth};
+    auto td = as_native(token_record(1000));
+    td.m_token_id = token_id;
     EXPECT_ANY_THROW(import(td));
 
     // The same output labelled native is an ordinary BDX record and is accepted.
     td.m_token_id = crypto::null_tid;
     EXPECT_EQ(import(td), 1u);
+  }
+
+  // The record's subaddress must be the one the output derives to. A label
+  // moved to another subaddress would move the balance with it.
+  TEST_F(TokenColdImport, record_labelled_with_another_subaddress_is_refused)
+  {
+    auto td = token_record(1000);
+    td.m_subaddr_index = {0, 1};
+    EXPECT_ANY_THROW(import(td));
+
+    auto native = as_native(token_record(1000));
+    native.m_subaddr_index = {0, 1};
+    EXPECT_ANY_THROW(import(native));
+
+    auto other_account = token_record(1000);
+    other_account.m_subaddr_index = {1, 0};
+    EXPECT_ANY_THROW(import(other_account));
+
+    EXPECT_EQ(w.get_num_transfer_details(), 0u);
+  }
+
+  TEST_F(TokenColdImport, record_paying_a_subaddress_is_imported_with_it)
+  {
+    const auto td = token_record(1000, {0, 1});
+    EXPECT_EQ(import(td), 1u);
+
+    const auto native = as_native(token_record(700, {0, 2}));
+    EXPECT_EQ(import(native, 1), 2u);
+
+    tools::wallet2::transfer_container stored;
+    w.get_transfers(stored);
+    EXPECT_EQ(stored[0].m_subaddr_index, (cryptonote::subaddress_index{0, 1}));
+    EXPECT_EQ(stored[1].m_subaddr_index, (cryptonote::subaddress_index{0, 2}));
+    EXPECT_EQ(stored[1].m_token_id, crypto::null_tid);
   }
 
   // A record already imported is copied again on a later import; the second
