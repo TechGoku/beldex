@@ -12,7 +12,7 @@
 namespace cryptonote
 {
   // Consensus bounds on a token descriptor. These are enforced by
-  // validate_token_descriptor_for_registration, which runs inside
+  // validate_token_descriptor, which runs inside
   // apply_token_operation_to_state -- changing any of them is a hardfork.
   inline constexpr uint8_t  TOKEN_DESCRIPTOR_VERSION    = 1;
   inline constexpr size_t   TOKEN_TICKER_MAX_LENGTH     = 14;
@@ -40,7 +40,24 @@ namespace cryptonote
   // of the value} otherwise, so that arbitrary bytes never reach a JSON string.
   std::pair<std::string, std::string> token_text_field_for_json(std::string_view key, std::string_view value);
 
-  bool validate_token_descriptor_for_registration(const token_descriptor_base& descriptor, std::string& error);
+  // True when `text` is not valid UTF-8 or contains a character that changes how
+  // the text around it is displayed instead of drawing anything: a C0 control
+  // (including ESC, CR, LF, BS), DEL, a C1 control, or a bidirectional
+  // embedding/override/isolate control (U+202A-U+202E, U+2066-U+2069).
+  bool token_text_has_display_controls(std::string_view text);
+
+  // `text` made safe to print to a terminal or UI: each character
+  // token_text_has_display_controls looks for is replaced by a visible escape
+  // (\xNN, or \uNNNN above U+00FF); invalid UTF-8 has every non-printable
+  // byte shown as \xNN. Use for any token text that is not known to have
+  // passed consensus validation, e.g. text read from an unsigned transaction.
+  std::string token_text_for_display(std::string_view text);
+
+  // Content rules for a token descriptor (ticker, full_name, decimal_point,
+  // supply bounds, meta_info, owner key). Consensus runs it on the descriptor of
+  // both register_token and update_token, and the wallet's JSON loader runs it
+  // for both modes, so a rule added here applies to registrations and updates.
+  bool validate_token_descriptor(const token_descriptor_base& descriptor, std::string& error);
   bool load_token_descriptor_from_json(std::string_view data, token_descriptor_base& descriptor, std::string& error, token_descriptor_json_mode mode = token_descriptor_json_mode::registration);
   bool load_token_descriptor_from_json_file(const fs::path& filename, token_descriptor_base& descriptor, std::string& error, token_descriptor_json_mode mode = token_descriptor_json_mode::registration);
 }

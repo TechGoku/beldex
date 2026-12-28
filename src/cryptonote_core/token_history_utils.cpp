@@ -330,7 +330,7 @@ bool apply_token_operation_to_state(
 
       {
         std::string descriptor_error;
-        if (!validate_token_descriptor_for_registration(d, descriptor_error))
+        if (!validate_token_descriptor(d, descriptor_error))
           return reject("register_token descriptor rejected: " + descriptor_error);
       }
 
@@ -413,7 +413,7 @@ bool apply_token_operation_to_state(
 
       {
         std::string descriptor_error;
-        if (!validate_token_descriptor_for_registration(d, descriptor_error))
+        if (!validate_token_descriptor(d, descriptor_error))
           return reject("update_token descriptor rejected: " + descriptor_error);
       }
 

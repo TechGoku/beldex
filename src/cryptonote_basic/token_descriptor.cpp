@@ -83,6 +83,31 @@ namespace
     return true;
   }
 
+  // Decodes the code point that starts at s[i] in valid UTF-8; sets len.
+  uint32_t utf8_code_point(std::string_view s, size_t i, size_t& len)
+  {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x80) { len = 1; return c; }
+    uint32_t cp;
+    if      ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; }
+    else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; }
+    else                         { len = 4; cp = c & 0x07; }
+    for (size_t k = 1; k < len; ++k)
+      cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);
+    return cp;
+  }
+
+  // Characters that change how text around them is drawn rather than drawing
+  // anything: C0 controls (ESC starts terminal escape sequences; CR, BS and LF
+  // move the cursor), DEL, C1 controls (U+009B is an 8-bit CSI on some
+  // terminals) and the bidirectional embedding/override/isolate controls,
+  // which reorder the text displayed after them.
+  bool is_display_control(uint32_t cp)
+  {
+    return cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F) ||
+        (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069);
+  }
+
   // the owner must be given as a wallet address, never as a raw hex key.
   // The address's base58 checksum catches typos at parse time; a raw key has
   // no redundancy, so one mistyped character would silently become an owner
@@ -143,7 +168,59 @@ std::pair<std::string, std::string> token_text_field_for_json(std::string_view k
   return {std::string{key} + "_hex", oxenc::to_hex(value)};
 }
 
-bool validate_token_descriptor_for_registration(const token_descriptor_base& descriptor, std::string& error)
+bool token_text_has_display_controls(std::string_view text)
+{
+  if (!valid_utf8(text))
+    return true;
+  for (size_t i = 0, len = 0; i < text.size(); i += len)
+    if (is_display_control(utf8_code_point(text, i, len)))
+      return true;
+  return false;
+}
+
+std::string token_text_for_display(std::string_view text)
+{
+  static constexpr char hex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(text.size());
+  if (!valid_utf8(text))
+  {
+    // Not text: show every byte outside printable ASCII as \xNN.
+    for (unsigned char c : text)
+    {
+      if (c >= 0x20 && c < 0x7F)
+        out += static_cast<char>(c);
+      else
+      {
+        out += "\\x";
+        out += hex[c >> 4];
+        out += hex[c & 0xF];
+      }
+    }
+    return out;
+  }
+  for (size_t i = 0, len = 0; i < text.size(); i += len)
+  {
+    const uint32_t cp = utf8_code_point(text, i, len);
+    if (!is_display_control(cp))
+      out.append(text.substr(i, len));
+    else if (cp < 0x100)
+    {
+      out += "\\x";
+      out += hex[(cp >> 4) & 0xF];
+      out += hex[cp & 0xF];
+    }
+    else
+    {
+      out += "\\u";
+      for (int shift = 12; shift >= 0; shift -= 4)
+        out += hex[(cp >> shift) & 0xF];
+    }
+  }
+  return out;
+}
+
+bool validate_token_descriptor(const token_descriptor_base& descriptor, std::string& error)
 {
   if (descriptor.version != TOKEN_DESCRIPTOR_VERSION)
   {
@@ -201,6 +278,13 @@ bool validate_token_descriptor_for_registration(const token_descriptor_base& des
   if (!valid_utf8(descriptor.meta_info))
   {
     error = "meta_info must be valid UTF-8 text";
+    return false;
+  }
+  // meta_info is shown to signers and users; a control character in it can
+  // rewrite what a terminal or UI shows around it (BELDEXAC-1278).
+  if (token_text_has_display_controls(descriptor.meta_info))
+  {
+    error = "meta_info must not contain control or bidirectional-override characters";
     return false;
   }
   return true;
@@ -299,7 +383,7 @@ bool load_token_descriptor_from_json(std::string_view data, token_descriptor_bas
       return false;
   }
 
-  return validate_token_descriptor_for_registration(descriptor, error);
+  return validate_token_descriptor(descriptor, error);
 }
 
 bool load_token_descriptor_from_json_file(const fs::path& filename, token_descriptor_base& descriptor, std::string& error, token_descriptor_json_mode mode)

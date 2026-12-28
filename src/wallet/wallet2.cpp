@@ -43,6 +43,7 @@
 #include "common/string_util.h"
 #include "cryptonote_basic/tx_extra.h"
 #include "cryptonote_basic/token_descriptor_operation_utils.h"
+#include "cryptonote_basic/token_descriptor.h"
 #include "cryptonote_core/beldex_name_system.h"
 #include "common/rules.h"
 #include "cryptonote_config.h"
@@ -2020,10 +2021,14 @@ std::vector<std::string> wallet2::describe_token_operation(const token_operation
     return lines;
 
   const std::string token_id_hex = tools::type_to_hex(details.token_id);
-  const auto amount_str = [&details](uint64_t amount) {
+  // Every text field here may come from an unsigned transaction written by the
+  // online wallet, so none of it is trusted to be printable (BELDEXAC-1278):
+  // control characters are shown as escapes instead of reaching the terminal.
+  const auto text = [](std::string_view s) { return cryptonote::token_text_for_display(s); };
+  const auto amount_str = [&details, &text](uint64_t amount) {
     if (details.decimal_point)
       return cryptonote::print_token_amount(amount, *details.decimal_point) +
-          (details.ticker.empty() ? std::string{} : " " + details.ticker);
+          (details.ticker.empty() ? std::string{} : " " + text(details.ticker));
     return std::to_string(amount) + tr(" atomic units (this wallet has not scanned the token's registration, so the decimal point is unknown)");
   };
   const auto owner_str = [&details]() {
@@ -2034,7 +2039,7 @@ std::vector<std::string> wallet2::describe_token_operation(const token_operation
   switch (details.type)
   {
     case op_type::register_token:
-      lines.push_back(std::string{tr("registers token ")} + details.descriptor.ticker + " (" + details.descriptor.full_name + "), " +
+      lines.push_back(std::string{tr("registers token ")} + text(details.descriptor.ticker) + " (" + text(details.descriptor.full_name) + "), " +
           tr("token id ") + token_id_hex);
       lines.push_back(std::string{tr("decimal point ")} + std::to_string(details.descriptor.decimal_point) +
           tr(", initial supply ") + amount_str(details.amount) +
@@ -2053,13 +2058,15 @@ std::vector<std::string> wallet2::describe_token_operation(const token_operation
 
     case op_type::update_token:
       lines.push_back(std::string{tr("updates token ")} + token_id_hex +
-          (details.ticker.empty() ? std::string{} : " (" + details.ticker + ")"));
+          (details.ticker.empty() ? std::string{} : " (" + text(details.ticker) + ")"));
+      lines.push_back(std::string{tr("meta_info after the update: ")} + text(details.descriptor.meta_info));
+      // The owner line comes last, directly above the confirmation question,
+      // so nothing printed after it can push it out of view.
       if (details.owner_is_this_wallet)
         lines.push_back(std::string{tr("owner after the update: ")} + owner_str());
       else
         lines.push_back(std::string{tr("WARNING: TRANSFERS OWNERSHIP of the token to ")} + owner_str() +
             tr(". This cannot be undone: this wallet will no longer be able to mint or update the token"));
-      lines.push_back(std::string{tr("meta_info after the update: ")} + details.descriptor.meta_info);
       break;
 
     default:
