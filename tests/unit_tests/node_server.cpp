@@ -384,5 +384,61 @@ TEST(node_server, bind_same_p2p_port)
   EXPECT_TRUE(init(new_node(), port_another));
 }
 
+namespace nodetool {
+struct node_server_test_access
+{
+  static bool handle_remote_peerlist(Server& server, const std::vector<peerlist_entry>& peerlist, const epee::net_utils::connection_context_base& context)
+  {
+    return server.handle_remote_peerlist(peerlist, context);
+  }
+};
+}
+
+// `count` distinct public addresses in first_octet.0.0.0/8
+static std::vector<nodetool::peerlist_entry> public_peers(uint32_t count, uint8_t first_octet)
+{
+  std::vector<nodetool::peerlist_entry> peers;
+  peers.reserve(count);
+  for (uint32_t i = 1; i <= count; ++i)
+  {
+    nodetool::peerlist_entry pe{};
+    pe.adr = MAKE_IPV4_ADDRESS_PORT(first_octet, (i >> 16) & 0xff, (i >> 8) & 0xff, i & 0xff, 19090);
+    pe.id = i;
+    peers.push_back(pe);
+  }
+  return peers;
+}
+
+TEST(peerlist, oversized_remote_list_is_refused_and_the_gray_list_kept)
+{
+  test_core pr_core;
+  cryptonote::t_cryptonote_protocol_handler<test_core> cprotocol(pr_core);
+  Server server(cprotocol);
+  cprotocol.set_p2p_endpoint(&server);
+  server.add_zone(epee::net_utils::zone::public_);
+
+  const epee::net_utils::connection_context_base ctx{epee::connection_id_t{}, MAKE_IPV4_ADDRESS_PORT(198,51,100,1,19090), false};
+  const auto gray_peers = [&] {
+    std::vector<nodetool::peerlist_entry> gray, white;
+    server.get_peerlist(gray, white);
+    return gray;
+  };
+  constexpr uint32_t max = cryptonote::p2p::MAX_PEERS_IN_HANDSHAKE;
+
+  // the honest maximum is merged
+  ASSERT_TRUE(nodetool::node_server_test_access::handle_remote_peerlist(server, public_peers(max, 203), ctx));
+  ASSERT_EQ(gray_peers().size(), max);
+
+  // one entry more is refused, and a list long enough to flush the gray list too
+  for (const uint32_t count : {max + 1, static_cast<uint32_t>(cryptonote::p2p::LOCAL_GRAY_PEERLIST_LIMIT) + 1000})
+  {
+    EXPECT_FALSE(nodetool::node_server_test_access::handle_remote_peerlist(server, public_peers(count, 198), ctx)) << count;
+    const auto gray = gray_peers();
+    EXPECT_EQ(gray.size(), max) << count;
+    for (const auto& pe : gray)
+      EXPECT_EQ(pe.adr.as<epee::net_utils::ipv4_network_address>().ip() & 0xff, 203u) << pe.adr.str();
+  }
+}
+
 namespace nodetool { template class node_server<cryptonote::t_cryptonote_protocol_handler<test_core>>; }
 namespace cryptonote { template class t_cryptonote_protocol_handler<test_core>; }

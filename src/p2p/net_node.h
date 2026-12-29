@@ -261,6 +261,7 @@ namespace nodetool
     virtual void clear_used_stripe_peers();
 
   private:
+    friend struct node_server_test_access;
 
     bool islimitup=false;
     bool islimitdown=false;

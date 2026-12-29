@@ -193,6 +193,7 @@ namespace p2p {
   inline constexpr auto DEFAULT_HANDSHAKE_INTERVAL               = 60s;
   inline constexpr uint32_t DEFAULT_PACKET_MAX_SIZE              = 50000000;
   inline constexpr uint32_t DEFAULT_PEERS_IN_HANDSHAKE           = 250;
+  inline constexpr uint32_t MAX_PEERS_IN_HANDSHAKE               = 250;
   inline constexpr auto DEFAULT_CONNECTION_TIMEOUT               = 5s;
   inline constexpr auto DEFAULT_SOCKS_CONNECT_TIMEOUT            = 45s;
   inline constexpr auto DEFAULT_PING_CONNECTION_TIMEOUT          = 2s;

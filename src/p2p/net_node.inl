@@ -1819,6 +1819,13 @@ namespace nodetool
   template<class t_payload_net_handler>
   bool node_server<t_payload_net_handler>::handle_remote_peerlist(const std::vector<peerlist_entry>& peerlist, const epee::net_utils::connection_context_base& context)
   {
+    // An honest node sends at most DEFAULT_PEERS_IN_HANDSHAKE entries. A longer list would be
+    // merged whole and, with every entry stamped last_seen = 0, push every earlier gray peer out.
+    if (peerlist.size() > cryptonote::p2p::MAX_PEERS_IN_HANDSHAKE)
+    {
+      MWARNING(context << "peer sent " << peerlist.size() << " peers, considered spamming");
+      return false;
+    }
     std::vector<peerlist_entry> peerlist_ = peerlist;
     if(!sanitize_peerlist(peerlist_))
       return false;
