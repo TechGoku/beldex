@@ -265,14 +265,14 @@ TEST_F(TokenColdSign, RefusesChangeTheTransactionDoesNotPayBack)
   cd.splitted_dsts.push_back(dest_to(own, 40));
   cd.change_dts = dest_to(own, 100);
   std::string err = sign_error(w, cd);
-  EXPECT_NE(err.find("claimed change is larger than what the transaction pays back"), std::string::npos) << err;
+  EXPECT_NE(err.find("claimed change does not match any output of the transaction"), std::string::npos) << err;
 
   // same address and amount, but a different asset does not back the claim
   cd = standard_cd();
   cd.splitted_dsts.push_back(dest_to(own, 100));
   cd.change_dts = dest_to(own, 100, token_id);
   err = sign_error(w, cd);
-  EXPECT_NE(err.find("claimed change is larger than what the transaction pays back"), std::string::npos) << err;
+  EXPECT_NE(err.find("claimed change does not match any output of the transaction"), std::string::npos) << err;
 }
 
 TEST_F(TokenColdSign, HonestChangeClaimPassesTheChangeChecks)

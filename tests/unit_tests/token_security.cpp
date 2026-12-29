@@ -1007,12 +1007,12 @@ TEST_F(TokenSecurity, NativeCoinNamesAreReservedForTickerAndFullName)
   {
     auto d = registration.descriptor;
     d.ticker = reserved;
-    EXPECT_FALSE(validate_token_descriptor_for_registration(d, error)) << reserved;
+    EXPECT_FALSE(validate_token_descriptor(d, error)) << reserved;
     EXPECT_NE(error.find("ticker is reserved"), std::string::npos) << error;
 
     d = registration.descriptor;
     d.full_name = reserved;
-    EXPECT_FALSE(validate_token_descriptor_for_registration(d, error)) << reserved;
+    EXPECT_FALSE(validate_token_descriptor(d, error)) << reserved;
     EXPECT_NE(error.find("full_name is reserved"), std::string::npos) << error;
   }
   // Names that merely contain the reserved words are not an exact match.
@@ -1020,7 +1020,7 @@ TEST_F(TokenSecurity, NativeCoinNamesAreReservedForTickerAndFullName)
   {
     auto d = registration.descriptor;
     d.full_name = ok;
-    EXPECT_TRUE(validate_token_descriptor_for_registration(d, error)) << ok << ": " << error;
+    EXPECT_TRUE(validate_token_descriptor(d, error)) << ok << ": " << error;
   }
 }
 
@@ -1033,7 +1033,7 @@ TEST_F(TokenSecurity, MetaInfoMustBeUtf8)
                                std::string{"\xf0\x9f\x9a\x80"}})
   {
     d.meta_info = ok;
-    EXPECT_TRUE(validate_token_descriptor_for_registration(d, error)) << error;
+    EXPECT_TRUE(validate_token_descriptor(d, error)) << error;
   }
   // Raw bytes, an overlong '/', a UTF-16 surrogate, a code point past U+10FFFF
   // and a truncated sequence.
@@ -1042,7 +1042,7 @@ TEST_F(TokenSecurity, MetaInfoMustBeUtf8)
                                 std::string{"\xe2\x82"}})
   {
     d.meta_info = bad;
-    EXPECT_FALSE(validate_token_descriptor_for_registration(d, error));
+    EXPECT_FALSE(validate_token_descriptor(d, error));
     EXPECT_NE(error.find("UTF-8"), std::string::npos) << error;
   }
 
