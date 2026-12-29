@@ -882,22 +882,41 @@ size_t estimate_rct_tx_size(int n_inputs, int mixin, int n_outputs, size_t extra
   return size;
 }
 
+// Bulletproof(+) weight clawback for a range proof over n_outputs values, as
+// the daemon computes it (get_transaction_weight_clawback); zero at two or fewer.
+static uint64_t estimate_range_proof_clawback(int n_outputs, bool bulletproof_plus)
+{
+  if (n_outputs <= 2)
+    return 0;
+  const uint64_t bp_base = (32 * ((bulletproof_plus ? 6 : 9) + 7 * 2)) / 2; // notional size of a 2 output proof, normalized to 1 proof (ie, divided by 2)
+  size_t log_padded_outputs = 2;
+  while ((1<<log_padded_outputs) < n_outputs)
+    ++log_padded_outputs;
+  uint64_t nlr = 2 * (6 + log_padded_outputs);
+  const uint64_t bp_size = 32 * ((bulletproof_plus ? 6 : 9) + nlr);
+  return (bp_base * (1<<log_padded_outputs) - bp_size) * 4 / 5;
+}
+
 uint64_t estimate_tx_weight(int n_inputs, int mixin, int n_outputs, size_t extra_size, bool clsag, bool bulletproof_plus, int n_token_inputs = 0, int n_token_outputs = 0)
 {
   size_t size = estimate_rct_tx_size(n_inputs, mixin, n_outputs, extra_size, clsag, bulletproof_plus, n_token_inputs, n_token_outputs);
-  if (n_outputs > 2)    
-  {
-    const uint64_t bp_base = (32 * ((bulletproof_plus ? 6 : 9) + 7 * 2)) / 2; // notional size of a 2 output proof, normalized to 1 proof (ie, divided by 2)
-    size_t log_padded_outputs = 2;
-    while ((1<<log_padded_outputs) < n_outputs)
-      ++log_padded_outputs;
-    uint64_t nlr = 2 * (6 + log_padded_outputs);
-    const uint64_t bp_size = 32 * ((bulletproof_plus ? 6 : 9) + nlr);
-    const uint64_t bp_clawback = (bp_base * (1<<log_padded_outputs) - bp_size) * 4 / 5;
+  // The native range proof covers only the native outputs, and the token
+  // outputs have their own Bulletproof+ with its own clawback (BELDEXAC-1864),
+  // so mirror the daemon: one clawback per proof.
+  //
+  // Callers pass n_outputs = destinations (native and token) + native change,
+  // and n_token_outputs = token destinations + one token change per token spent;
+  // token change is not in n_outputs. So native outputs =
+  // n_outputs - n_token_outputs + token_change, and token_change is at most
+  // min(n_token_outputs, n_token_inputs). Using that bound never estimates
+  // fewer native outputs than the tx will have, so the fee is never short.
+  const int token_change_bound = std::min(n_token_outputs, n_token_inputs);
+  const int n_native_outputs = std::clamp(n_outputs - n_token_outputs + token_change_bound, 0, n_outputs);
+  const uint64_t bp_clawback = estimate_range_proof_clawback(n_native_outputs, bulletproof_plus) +
+      estimate_range_proof_clawback(n_token_outputs, true /*token proof is always Bulletproof+*/);
+  if (bp_clawback)
     MDEBUG("clawback on size " << size << ": " << bp_clawback);
-    size += bp_clawback;
-  }
-  return size;
+  return size + bp_clawback;
 }
 
 uint64_t estimate_fee(int n_inputs, int mixin, int n_outputs, size_t extra_size, bool clsag, bool bulletproof_plus, byte_and_output_fees base_fees, uint64_t fee_percent, uint64_t fee_fixed, uint64_t fee_quantization_mask, int n_token_inputs = 0, int n_token_outputs = 0)

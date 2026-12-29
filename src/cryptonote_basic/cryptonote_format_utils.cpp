@@ -105,6 +105,30 @@ namespace cryptonote
     return bp_clawback;
   }
   //---------------------------------------------------------------
+  // Clawback for the privacy-token range proof (zy_outs_range_proof). It is a
+  // second Bulletproof+ that aggregates every token output of the tx, separate
+  // from the native range proof, so it gets the same clawback as the native
+  // proof does, computed on its own padded size. Without it a tx with many
+  // token outputs paid for the proof's log-sized bytes but not for its
+  // linear verification cost (BELDEXAC-1864). The count comes from the outputs
+  // rather than the proof so pruned and full weights agree.
+  uint64_t get_token_range_proof_weight_clawback(const transaction &tx)
+  {
+    const size_t n_token_outputs = std::count_if(tx.vout.begin(), tx.vout.end(), [](const cryptonote::tx_out& out) {
+      return std::holds_alternative<cryptonote::tx_out_zyphora>(out.target); });
+    size_t n_padded = 1, log_padded = 0;
+    while (n_padded < n_token_outputs)
+    {
+      n_padded <<= 1;
+      ++log_padded;
+    }
+    if (n_padded <= 2)
+      return 0;
+    const uint64_t bp_base = (32 * (6 + 7 * 2)) / 2; // token proof is always Bulletproof+
+    const uint64_t bp_size = 32 * (6 + 2 * (log_padded + 6));
+    return (bp_base * n_padded - bp_size) * 4 / 5;
+  }
+  //---------------------------------------------------------------
   // Estimated size of the privacy-token data (zy_sig and token_proofs) of a tx
   // that does not carry it: one ZY_sig per token input, and per-output parts
   // of the surjection, balance and range proofs. Zero for a non-token tx.
@@ -499,7 +523,7 @@ namespace cryptonote
     if (!bulletproof && !bulletproof_plus)
       return blob_size;
     const size_t n_padded_outputs = bulletproof_plus ? rct::n_bulletproof_plus_max_amounts(rv.p.bulletproofs_plus) : rct::n_bulletproof_max_amounts(rv.p.bulletproofs);
-    uint64_t bp_clawback = get_transaction_weight_clawback(tx, n_padded_outputs);
+    uint64_t bp_clawback = get_transaction_weight_clawback(tx, n_padded_outputs) + get_token_range_proof_weight_clawback(tx);
     CHECK_AND_ASSERT_THROW_MES_L1(bp_clawback <= std::numeric_limits<uint64_t>::max() - blob_size, "Weight overflow");
     
     // Add artificial weight padding for view wallets missing Zyphora token proofs
@@ -563,8 +587,8 @@ namespace cryptonote
     // privacy-token signatures and proofs: an estimate, not the exact size
     weight += estimate_token_proofs_size(tx);
 
-    // clawback
-    uint64_t bp_clawback = get_transaction_weight_clawback(tx, n_padded_outputs);
+    // clawback: native range proof, then the token range proof
+    uint64_t bp_clawback = get_transaction_weight_clawback(tx, n_padded_outputs) + get_token_range_proof_weight_clawback(tx);
     CHECK_AND_ASSERT_THROW_MES_L1(bp_clawback <= std::numeric_limits<uint64_t>::max() - weight, "Weight overflow");
     weight += bp_clawback;
 

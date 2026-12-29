@@ -294,6 +294,11 @@ namespace cryptonote
   uint64_t get_transaction_weight(const transaction &tx);
   uint64_t get_transaction_weight(const transaction &tx, size_t blob_size);
   uint64_t get_pruned_transaction_weight(const transaction &tx);
+  // Extra weight charged for the privacy-token range proof: the same Bulletproof+
+  // clawback the native range proof gets, on the token proof's own padded size
+  // (token outputs rounded up to a power of two; zero at two or fewer). Part of
+  // both get_transaction_weight and get_pruned_transaction_weight.
+  uint64_t get_token_range_proof_weight_clawback(const transaction &tx);
 
   bool check_money_overflow(const transaction& tx);
   bool check_outs_overflow(const transaction& tx);
