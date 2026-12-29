@@ -83,6 +83,8 @@ namespace cryptonote
     bool m_invalid_type;
     bool m_key_image_locked_by_mnode;
     bool m_key_image_blacklisted;
+    bool m_legacy_rct_message = false;    // valid, but signed over the ringct message used before the privacy-token fork
+    bool m_invalid_rct_signature = false; // the ring signatures themselves did not verify
     std::string m_verbose_error;
     vote_verification_context m_vote_ctx;
 

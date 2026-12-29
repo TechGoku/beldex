@@ -1,6 +1,8 @@
 // Copyright (c) 2026, The Beldex Project
 #include "gtest/gtest.h"
+#include "cryptonote_basic/account.h"
 #include "cryptonote_core/cryptonote_core.h"
+#include "cryptonote_core/cryptonote_tx_utils.h"
 #include "cryptonote_core/tx_pool.h"
 #include "cryptonote_core/uptime_proof.h"
 #include "common/lock.h"
@@ -579,4 +581,260 @@ TEST_F(TokenPool, CachedFeesAreRecomputedWhenTheVersionChanges)
   tx_pool_test_access::recompute_fees(pool, hf::hf21_bulletproof_plus);
   EXPECT_EQ(meta_fee(id), F + BURN);
   EXPECT_DOUBLE_EQ(tx_pool_test_access::indexed_fee_per_weight(pool, id), (F + BURN) / (double)meta.weight);
+}
+
+// The ringct message covers the Bulletproof+ proof from the privacy-token fork. Native txs signed
+// over the earlier message stay minable for LEGACY_RCT_MESSAGE_GRACE_BLOCKS blocks. These tests
+// spend real outputs of the fixture chain, so nothing in the input check is substituted.
+class LegacyRctWindow : public TokenPool
+{
+protected:
+  static constexpr uint64_t FORK = 60;
+  static constexpr uint64_t WINDOW_END = FORK + LEGACY_RCT_MESSAGE_GRACE_BLOCKS;
+  static constexpr uint64_t BEFORE = FORK - 1; // The next block is the last one before the fork.
+  static constexpr hf OLD = hf::hf21_bulletproof_plus, NEW = feature::PRIVACY_TOKENS;
+  static constexpr size_t RING = TX_OUTPUT_DECOYS + 1;
+  static constexpr uint64_t AMOUNT = 1000 * beldex::COIN;
+  account_base alice, bob;
+  struct coin { uint64_t index; crypto::public_key tx_pub, key; };
+  std::vector<coin> coins; // Alice's coinbase outputs, in chain order.
+
+  void SetUp() override
+  {
+    TokenPool::SetUp();
+    if (HasFatalFailure()) return;
+    alice.generate();
+    bob.generate();
+    fakechain_hardforks = {{hf::hf1, 0, 0, 0}, {OLD, 0, 1, 0}, {NEW, 0, FORK, 0}};
+    ASSERT_TRUE(pool.init(0));
+    grow_to(BEFORE);
+  }
+  // Adds blocks, each paying Alice, until the next block is `height`.
+  void grow_to(uint64_t height)
+  {
+    while (db->height() < height)
+    {
+      const uint64_t h = db->height();
+      const keypair tx_key{hw::get_device("default")};
+      crypto::key_derivation derivation;
+      coin c{db->get_num_outputs(0), tx_key.pub, {}};
+      ASSERT_TRUE(crypto::generate_key_derivation(alice.get_keys().m_account_address.m_view_public_key, tx_key.sec, derivation));
+      ASSERT_TRUE(crypto::derive_public_key(derivation, 0, alice.get_keys().m_account_address.m_spend_public_key, c.key));
+      block blk{};
+      blk.major_version = get_network_version(FAKECHAIN, h);
+      blk.timestamp = h;
+      blk.prev_id = db->top_block_hash();
+      blk.miner_tx.version = txversion::v4_tx_types;
+      blk.miner_tx.vin.emplace_back(txin_gen{h});
+      blk.miner_tx.vout.push_back(tx_out{AMOUNT, txout_to_key{c.key}});
+      blk.miner_tx.output_unlock_times = {0};
+      add_tx_extra<tx_extra_pub_key>(blk.miner_tx, tx_key.pub);
+      {
+        db_wtxn_guard guard(db);
+        db->add_block({blk, block_to_blob(blk)}, 1, 1, h + 1, h + 1, {});
+        guard.stop();
+      }
+      coins.push_back(c);
+      ASSERT_EQ(db->height(), h + 1);
+      ASSERT_TRUE(pool.on_blockchain_inc(blk));
+    }
+  }
+  // Alice spends coins[real] to Bob, signed the way a wallet does at `version`.
+  transaction spend(size_t real, hf version)
+  {
+    constexpr uint64_t SEND = 10 * beldex::COIN, PAID = 20 * beldex::COIN, BURN = 15 * beldex::COIN;
+    const auto& bob_addr = bob.get_keys().m_account_address;
+    const auto& alice_addr = alice.get_keys().m_account_address;
+    tx_source_entry src{};
+    for (size_t i = 0; i < RING; ++i)
+      src.outputs.emplace_back(coins[i].index, rct::ctkey{rct::pk2rct(coins[i].key), rct::zeroCommit(AMOUNT)});
+    src.real_output = real;
+    src.real_out_tx_key = coins[real].tx_pub;
+    src.real_output_in_tx_index = 0;
+    src.amount = AMOUNT;
+    src.rct = true;
+    src.mask = rct::identity();
+    const tx_destination_entry change{AMOUNT - SEND - PAID, alice_addr, false};
+    std::vector<tx_destination_entry> destinations{{SEND, bob_addr, false}, change};
+    std::vector<tx_source_entry> sources{src};
+    beldex_construct_tx_params params;
+    params.hf_version = version;
+    params.tx_type = txtype::standard;
+    params.burn_fixed = BURN;
+    transaction built;
+    crypto::secret_key tx_key;
+    std::vector<crypto::secret_key> additional_tx_keys;
+    if (!construct_tx_and_get_tx_key(alice.get_keys(), {{alice_addr.m_spend_public_key, {0, 0}}}, sources, destinations,
+            change, {}, built, 0, tx_key, additional_tx_keys, {rct::RangeProofType::PaddedBulletproof, 4}, nullptr, params))
+      throw std::runtime_error("Cannot build a transfer");
+    return reload(built);
+  }
+  // As a node receives it.
+  static transaction reload(const transaction& in)
+  {
+    transaction out;
+    if (!parse_and_validate_tx_from_blob(tx_to_blob(in), out))
+      throw std::runtime_error("Cannot parse a transfer");
+    return out;
+  }
+  // The input check a block at the current height runs.
+  bool minable(const transaction& in, tx_verification_context& tvc)
+  {
+    transaction copy = reload(in);
+    uint64_t height;
+    crypto::hash id;
+    return chain.check_tx_inputs(copy, height, id, tvc);
+  }
+  bool minable(const transaction& in)
+  {
+    tx_verification_context tvc{};
+    return minable(in, tvc);
+  }
+  bool relay(const transaction& in, tx_pool_options opts = tx_pool_options::from_peer())
+  {
+    transaction copy = reload(in);
+    tx_verification_context tvc{};
+    return pool.add_tx(copy, tvc, opts, chain.get_network_version());
+  }
+  // The admission a flash quorum member runs before it signs.
+  bool quorum_accepts(const transaction& in, tx_verification_context& tvc)
+  {
+    auto flash = std::make_shared<flash_tx>(chain.get_current_blockchain_height());
+    flash->tx = reload(in);
+    bool exists = false;
+    return pool.add_new_flash(flash, tvc, exists);
+  }
+  bool in_template(const transaction& in)
+  {
+    const block blk = block_template();
+    const auto id = get_transaction_hash(in);
+    return std::find(blk.tx_hashes.begin(), blk.tx_hashes.end(), id) != blk.tx_hashes.end();
+  }
+};
+
+TEST_F(LegacyRctWindow, OldSignaturesAreAcceptedForExactlyTheWindow)
+{
+  const auto old_tx = spend(0, OLD), new_tx = spend(1, NEW);
+  EXPECT_TRUE(minable(old_tx));
+  EXPECT_FALSE(minable(new_tx));
+  for (uint64_t height = FORK; height < WINDOW_END; ++height)
+  {
+    grow_to(height);
+    tx_verification_context old_tvc{}, new_tvc{};
+    EXPECT_TRUE(minable(old_tx, old_tvc)) << height;
+    EXPECT_TRUE(old_tvc.m_legacy_rct_message) << height;
+    EXPECT_TRUE(minable(new_tx, new_tvc)) << height;
+    EXPECT_FALSE(new_tvc.m_legacy_rct_message) << height;
+  }
+  grow_to(WINDOW_END);
+  tx_verification_context tvc{};
+  EXPECT_FALSE(minable(old_tx, tvc));
+  EXPECT_TRUE(tvc.m_invalid_rct_signature);
+  EXPECT_TRUE(minable(new_tx));
+}
+
+// Neither a broken signature nor privacy-token content gets the old-format fallback.
+TEST_F(LegacyRctWindow, TheFallbackIsOnlyForValidNativeTransactions)
+{
+  grow_to(FORK);
+  const auto old_tx = spend(0, OLD);
+  ASSERT_TRUE(minable(old_tx));
+
+  auto broken = old_tx;
+  broken.invalidate_hashes();
+  broken.rct_signatures.p.CLSAGs[0].s[0] = rct::skGen();
+  tx_verification_context broken_tvc{};
+  EXPECT_FALSE(minable(broken, broken_tvc));
+  EXPECT_TRUE(broken_tvc.m_invalid_rct_signature);
+
+  auto token = old_tx;
+  token.invalidate_hashes();
+  token.token_proofs.emplace_back(rct::token_operation_ownership_proof{});
+  ASSERT_TRUE(tx_has_privacy_token_content(token));
+  tx_verification_context token_tvc{};
+  uint64_t height;
+  crypto::hash id;
+  // Checked as it is: a standard tx without token outputs does not serialize this section.
+  EXPECT_FALSE(chain.check_tx_inputs(token, height, id, token_tvc));
+  EXPECT_TRUE(token_tvc.m_invalid_rct_signature) << token_tvc.m_verbose_error;
+}
+
+// A quorum member must not promise finality for a tx that stops being minable when the window ends.
+TEST_F(LegacyRctWindow, QuorumRefusesOldSignaturesFromTheFork)
+{
+  {
+    tx_verification_context tvc{};
+    EXPECT_TRUE(quorum_accepts(spend(0, OLD), tvc)) << print_tx_verification_context(tvc);
+  }
+  for (const uint64_t height : {FORK, WINDOW_END - 1})
+  {
+    grow_to(height);
+    const auto old_tx = spend(1, OLD);
+    tx_verification_context tvc{};
+    EXPECT_FALSE(quorum_accepts(old_tx, tvc)) << height;
+    EXPECT_EQ(tvc.m_verbose_error, "flash transactions must be signed in the current ringct format") << height;
+    EXPECT_FALSE(pool.have_tx(get_transaction_hash(old_tx))) << height;
+  }
+  tx_verification_context tvc{};
+  EXPECT_TRUE(quorum_accepts(spend(1, NEW), tvc)) << print_tx_verification_context(tvc);
+}
+
+// The refusal is about new promises only: a flash the quorum approved is still taken, and an
+// ordinary relayed tx is still accepted while a block may carry it.
+TEST_F(LegacyRctWindow, ApprovedFlashesAndOrdinaryTxsAreStillTaken)
+{
+  grow_to(FORK);
+  const auto flash = spend(0, OLD), ordinary = spend(1, OLD);
+  EXPECT_TRUE(relay(flash, tx_pool_options::new_flash(/*approved=*/true, NEW)));
+  EXPECT_TRUE(relay(ordinary));
+  EXPECT_TRUE(in_template(flash));
+  EXPECT_TRUE(in_template(ordinary));
+}
+
+// A flash approved in the last block before the fork can be mined in every block of the window.
+TEST_F(LegacyRctWindow, FlashApprovedBeforeTheForkStaysMinable)
+{
+  const auto flash = spend(0, OLD);
+  tx_verification_context tvc{};
+  ASSERT_TRUE(quorum_accepts(flash, tvc)) << print_tx_verification_context(tvc);
+  for (uint64_t height = FORK; height < WINDOW_END; ++height)
+  {
+    grow_to(height);
+    EXPECT_TRUE(in_template(flash)) << height;
+  }
+}
+
+// When the window closes, the txs it strands leave the pool and the flash list, so the sender can
+// submit a re-signed one. Txs kept by block stay: they may belong to an alt chain.
+TEST_F(LegacyRctWindow, StrandedTxsLeaveThePoolWhenTheWindowCloses)
+{
+  grow_to(FORK);
+  const auto stranded = spend(0, OLD), current = spend(1, NEW), from_block = spend(2, OLD);
+  const auto stranded_id = get_transaction_hash(stranded);
+  ASSERT_TRUE(relay(stranded));
+  ASSERT_TRUE(relay(current));
+  ASSERT_TRUE(relay(from_block, tx_pool_options::from_block()));
+  tx_pool_test_access::flash_approved(pool, stranded_id);
+
+  grow_to(WINDOW_END - 1);
+  EXPECT_EQ(pool.get_transactions_count(), 3u);
+  const auto resigned = spend(0, NEW);
+  EXPECT_FALSE(relay(resigned)); // Its key image is still held.
+
+  grow_to(WINDOW_END);
+  EXPECT_FALSE(pool.have_tx(stranded_id));
+  EXPECT_FALSE(tx_pool_test_access::in_flash_list(pool, stranded_id));
+  EXPECT_TRUE(pool.have_tx(get_transaction_hash(current)));
+  EXPECT_TRUE(pool.have_tx(get_transaction_hash(from_block)));
+  EXPECT_TRUE(relay(resigned));
+}
+
+// A node that stopped before it could clean up does so when it starts.
+TEST_F(LegacyRctWindow, StrandedTxsAreRemovedAtStartup)
+{
+  grow_to(WINDOW_END);
+  const auto stranded = insert(spend(0, OLD), 1, /*verified=*/true, /*kept_by_block=*/false);
+  const auto current = insert(spend(1, NEW), 1, /*verified=*/true, /*kept_by_block=*/false);
+  EXPECT_FALSE(pool.have_tx(stranded));
+  EXPECT_TRUE(pool.have_tx(current));
 }

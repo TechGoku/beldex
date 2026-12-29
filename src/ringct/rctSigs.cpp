@@ -1739,7 +1739,9 @@ namespace rct {
 
     //ver RingCT simple
     //assumes only post-rct style inputs (at least for max anonymity)
-    bool verRctNonSemanticsSimple(const rctSig & rv, bool hash_bulletproof_plus) {
+    bool verRctNonSemanticsSimple(const rctSig & rv, bool hash_bulletproof_plus, bool allow_legacy_message, bool *used_legacy_message) {
+      if (used_legacy_message)
+        *used_legacy_message = false;
       try
       {
         PERF_TIMER(verRctNonSemanticsSimple);
@@ -1762,28 +1764,51 @@ namespace rct {
 
         const keyV &pseudoOuts = bulletproof || bulletproof_plus ? rv.p.pseudoOuts : rv.pseudoOuts;
 
-        const key message = get_pre_clsag_hash(rv, hw::get_device("default"), hash_bulletproof_plus);
+        // Every input has to verify against the same message: the fallback
+        // below retries the whole transaction, never a single input.
+        const auto verify_with = [&](bool hash_bpp) {
+          const key message = get_pre_clsag_hash(rv, hw::get_device("default"), hash_bpp);
 
-        results.clear();
-        results.resize(rv.mixRing.size());
-        for (size_t i = 0 ; i < rv.mixRing.size() ; i++) {
-          tpool.submit(&waiter, [&, i] {
-              if (is_rct_clsag(rv.type))
-                  results[i] = verRctCLSAGSimple(message, rv.p.CLSAGs[i], rv.mixRing[i], pseudoOuts[i]);
-              else
-                  results[i] = verRctMGSimple(message, rv.p.MGs[i], rv.mixRing[i], pseudoOuts[i]);
-          });
-        }
-        waiter.wait(&tpool);
+          results.clear();
+          results.resize(rv.mixRing.size());
+          for (size_t i = 0 ; i < rv.mixRing.size() ; i++) {
+            tpool.submit(&waiter, [&, i] {
+                if (is_rct_clsag(rv.type))
+                    results[i] = verRctCLSAGSimple(message, rv.p.CLSAGs[i], rv.mixRing[i], pseudoOuts[i]);
+                else
+                    results[i] = verRctMGSimple(message, rv.p.MGs[i], rv.mixRing[i], pseudoOuts[i]);
+            });
+          }
+          waiter.wait(&tpool);
 
-        for (size_t i = 0; i < results.size(); ++i) {
-          if (!results[i]) {
-            LOG_PRINT_L1("verRctMGSimple/verRctCLSAGSimple failed for input " << i);
-            return false;
+          for (size_t i = 0; i < results.size(); ++i) {
+            if (!results[i]) {
+              LOG_PRINT_L1("verRctMGSimple/verRctCLSAGSimple failed for input " << i);
+              return false;
+            }
+          }
+          return true;
+        };
+
+        if (verify_with(hash_bulletproof_plus))
+          return true;
+
+        // A Bulletproof+ transaction signed before the proof was added to the
+        // signed message. It is the only type whose message depends on
+        // hash_bulletproof_plus, and the caller decides how long it is
+        // still accepted.
+        if (hash_bulletproof_plus && allow_legacy_message && rv.type == RCTType::BulletproofPlus)
+        {
+          if (verify_with(false))
+          {
+            LOG_PRINT_L2("ringct signatures verified against the legacy message (Bulletproof+ proof not hashed)");
+            if (used_legacy_message)
+              *used_legacy_message = true;
+            return true;
           }
         }
 
-        return true;
+        return false;
       }
       // we can get deep throws from ge_frombytes_vartime if input isn't valid
       catch (const std::exception &e)

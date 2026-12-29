@@ -206,7 +206,11 @@ namespace rct {
     inline bool verRct(const rctSig & rv) { return verRct(rv, true) && verRct(rv, false); }
     bool verRctSemanticsSimple(const rctSig & rv);
     bool verRctSemanticsSimple(const std::vector<const rctSig*> & rv);
-    bool verRctNonSemanticsSimple(const rctSig & rv, bool hash_bulletproof_plus = false);
+    // allow_legacy_message: when hash_bulletproof_plus is set, also accept a
+    // Bulletproof+ transaction signed over the earlier message that left the
+    // proof out. Only for the grace window after the message changed.
+    // used_legacy_message: if given, set to whether that is how rv verified.
+    bool verRctNonSemanticsSimple(const rctSig & rv, bool hash_bulletproof_plus = false, bool allow_legacy_message = false, bool *used_legacy_message = nullptr);
     inline bool verRctSimple(const rctSig & rv) { return verRctSemanticsSimple(rv) && verRctNonSemanticsSimple(rv); }
     xmr_amount decodeRct(const rctSig & rv, const key & sk, unsigned int i, key & mask, hw::device &hwdev);
     xmr_amount decodeRct(const rctSig & rv, const key & sk, unsigned int i, hw::device &hwdev);

@@ -503,6 +503,14 @@ namespace cryptonote
     cryptonote::txpool_tx_meta_t meta;
     bool inputs_okay = check_tx_inputs([&tx]()->cryptonote::transaction&{ return tx; }, id, max_used_block_height, max_used_block_id, tvc, opts.kept_by_block,
         opts.approved_flash ? flash_rollback_height : nullptr);
+    if (inputs_okay && opts.refuse_legacy_rct && tvc.m_legacy_rct_message)
+    {
+      LOG_PRINT_L1("Refusing flash tx " << id << ": signed over the pre-fork ringct message");
+      tvc.m_verbose_error = "flash transactions must be signed in the current ringct format";
+      tvc.m_verifivation_failed = true;
+      tvc.m_invalid_input = true;
+      return false;
+    }
     const bool non_standard_tx = !tx.is_transfer();
     if (!inputs_okay)
     {
@@ -1670,6 +1678,11 @@ namespace cryptonote
     if (const hf next = m_blockchain.get_network_version(); next != m_fee_version)
       recompute_fees(next);
 
+    // The next block is the first one past the grace window for pre-fork signatures.
+    if (const auto fork = hard_fork_begins(m_blockchain.nettype(), feature::PRIVACY_TOKENS);
+        fork && m_blockchain.get_current_blockchain_height() == *fork + LEGACY_RCT_MESSAGE_GRACE_BLOCKS)
+      remove_expired_legacy_rct_txs();
+
     std::vector<transaction> pool_txs;
     get_transactions(pool_txs);
     if (pool_txs.empty()) return true;
@@ -1851,6 +1864,47 @@ namespace cryptonote
     }
 
     return true;
+  }
+  //---------------------------------------------------------------------------------
+  void tx_memory_pool::remove_expired_legacy_rct_txs()
+  {
+    std::vector<transaction> pool_txs;
+    get_transactions(pool_txs);
+    for (transaction &pool_tx : pool_txs)
+    {
+      // The only type whose signed message changed at the fork.
+      if (pool_tx.rct_signatures.type != rct::RCTType::BulletproofPlus)
+        continue;
+
+      crypto::hash tx_hash;
+      txpool_tx_meta_t meta;
+      if (!get_transaction_hash(pool_tx, tx_hash) || !m_blockchain.get_txpool_tx_meta(tx_hash, meta))
+      {
+        MERROR("Failed to read a txpool tx to re-check its ringct signatures");
+        continue;
+      }
+      if (meta.kept_by_block)
+        continue;
+
+      // Only a failed signature is permanent; any other failure is left to the usual expiry.
+      tx_verification_context tvc{};
+      uint64_t max_used_block_height = 0;
+      crypto::hash max_used_block_id = null_hash;
+      if (m_blockchain.check_tx_inputs(pool_tx, max_used_block_height, max_used_block_id, tvc) || !tvc.m_invalid_rct_signature)
+        continue;
+
+      MINFO("Removing tx " << tx_hash << " from the pool: its pre-fork ringct signatures are no longer accepted");
+      transaction tx;
+      cryptonote::blobdata blob;
+      size_t tx_weight;
+      uint64_t fee;
+      bool relayed, do_not_relay, double_spend_seen;
+      if (take_tx(tx_hash, tx, blob, tx_weight, fee, relayed, do_not_relay, double_spend_seen))
+      {
+        auto flash_lock = flash_unique_lock();
+        m_flashes.erase(tx_hash);
+      }
+    }
   }
   //---------------------------------------------------------------------------------
   bool tx_memory_pool::on_blockchain_dec()
@@ -2531,6 +2585,16 @@ end:
     // The cached fees were computed when each tx arrived, possibly under the rules of an earlier
     // version than the next block's (e.g. a node stopped just before a fork).
     recompute_fees(m_blockchain.get_network_version());
+
+    // In case the node stopped before on_blockchain_inc could do this. No tx from before the end of
+    // the window is still pooled once MEMPOOL_TX_LIVETIME has passed.
+    if (const auto fork = hard_fork_begins(m_blockchain.nettype(), feature::PRIVACY_TOKENS))
+    {
+      const uint64_t height = m_blockchain.get_current_blockchain_height();
+      const uint64_t window_end = *fork + LEGACY_RCT_MESSAGE_GRACE_BLOCKS;
+      if (height >= window_end && height < window_end + MEMPOOL_TX_LIVETIME / TARGET_BLOCK_TIME)
+        remove_expired_legacy_rct_txs();
+    }
 
     // Ignore deserialization error
     return true;

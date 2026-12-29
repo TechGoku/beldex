@@ -80,6 +80,7 @@ namespace cryptonote
     uint64_t fee_percent = 100; ///< the required miner tx fee in percent relative to the base required miner tx fee; must be >= 100.
     uint64_t burn_fixed = 0; ///< a required minimum amount that must be burned (in atomic currency)
     uint64_t burn_percent = 0; ///< a required amount as a percentage of the base required miner tx fee that must be burned (additive with burn_fixed, if both > 0)
+    bool refuse_legacy_rct = false; ///< refuse a tx signed over the pre-fork ringct message, even while the grace window still accepts it in a block
 
     static tx_pool_options from_block() { tx_pool_options o; o.kept_by_block = true; o.relayed = true; return o; }
     static tx_pool_options from_peer() { tx_pool_options o; o.relayed = true; return o; }
@@ -91,6 +92,9 @@ namespace cryptonote
       o.fee_percent = beldex::FLASH_MINER_TX_FEE_PERCENT;
       o.burn_percent = beldex::FLASH_BURN_TX_FEE_PERCENT_OLD;
       o.burn_fixed = beldex::FLASH_BURN_FIXED;
+      // Such a tx can only be mined until the grace window ends, so this node must not sign a
+      // finality promise for it. One the quorum already approved is still taken.
+      o.refuse_legacy_rct = !approved;
       return o;
     }
   };
@@ -681,6 +685,16 @@ namespace cryptonote
      * @param version the version of the next block
      */
     void recompute_fees(hf version);
+
+    /**
+     * @brief drop pooled txs that can never be mined because the grace window for the pre-fork
+     * ringct message (LEGACY_RCT_MESSAGE_GRACE_BLOCKS) is over
+     *
+     * Without this they would hold their key images until they expire, and the sender's re-signed
+     * replacement would be refused as a double spend. Txs kept by block are left alone: they may
+     * belong to an alt chain. Callers must hold m_transactions_lock and the blockchain lock.
+     */
+    void remove_expired_legacy_rct_txs();
 
     /**
      * @brief is some OTHER pooled tx already carrying an operation on this token?

@@ -122,6 +122,10 @@ inline constexpr uint64_t BLOCKS_PER_DAY    = 24h / TARGET_BLOCK_TIME;
 inline constexpr auto MEMPOOL_TX_LIVETIME                    = 3 * 24h;
 inline constexpr auto MEMPOOL_TX_FROM_ALT_BLOCK_LIVETIME     = 7 * 24h;
 inline constexpr auto MEMPOOL_PRUNE_NON_STANDARD_TX_LIFETIME = 2h;
+// Blocks after the privacy-token fork during which a native transaction signed
+// over the pre-fork ringct message is still accepted. Consensus: every node
+// must use the same value. Matches the 10-block window of the CLSAG fork.
+inline constexpr uint64_t LEGACY_RCT_MESSAGE_GRACE_BLOCKS    = 10;
 inline constexpr size_t DEFAULT_MEMPOOL_MAX_WEIGHT           = 72h / TARGET_BLOCK_TIME * 300'000;  // 3 days worth of full 300kB blocks
 
 inline constexpr uint64_t FEE_PER_BYTE                         = 215;   // Fallback used in wallet if no fee is available from RPC
