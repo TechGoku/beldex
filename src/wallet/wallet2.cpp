@@ -7725,6 +7725,11 @@ wallet2::token_balances(uint32_t subaddr_index_major, bool strict) const
   return result;
 }
 //----------------------------------------------------------------------------------------------------
+bool wallet2::is_token_balance_output(const transfer_details& td, bool strict) const
+{
+  return td.is_zyphora() && !is_spent(td, strict) && !td.m_frozen;
+}
+//----------------------------------------------------------------------------------------------------
 void wallet2::get_transfers(wallet2::transfer_container& incoming_transfers) const
 {
   incoming_transfers = m_transfers;

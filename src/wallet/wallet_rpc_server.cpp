@@ -697,7 +697,7 @@ namespace tools
         std::map<crypto::token_id, uint64_t> token_total, token_unlocked;
         for (const auto& td : transfers)
         {
-          if (!td.is_zyphora() || td.m_spent) continue;
+          if (!m_wallet->is_token_balance_output(td, req.strict)) continue;
           if (!req.all_accounts && td.m_subaddr_index.major != req.account_index) continue;
           if (!req.address_indices.empty() && req.address_indices.count(td.m_subaddr_index.minor) == 0) continue;
           const bool unlocked = m_wallet->is_transfer_unlocked(td);
@@ -732,7 +732,7 @@ namespace tools
           // HF22: track token subaddresses
           for (const auto& td : transfers)
           {
-            if (td.is_zyphora() && !td.m_spent && td.m_subaddr_index.major == account_index)
+            if (m_wallet->is_token_balance_output(td, req.strict) && td.m_subaddr_index.major == account_index)
               address_indices.insert(td.m_subaddr_index.minor);
           }
         }
@@ -754,7 +754,7 @@ namespace tools
           const uint64_t blockchain_height = m_wallet->get_blockchain_current_height();
           for (const auto& td : transfers)
           {
-            if (!td.is_zyphora() || td.m_spent) continue;
+            if (!m_wallet->is_token_balance_output(td, req.strict)) continue;
             if (td.m_subaddr_index != index) continue;
             const bool unlocked = m_wallet->is_transfer_unlocked(td);
             subaddr_token_total[td.m_token_id] += td.m_amount;

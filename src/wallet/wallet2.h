@@ -1035,6 +1035,10 @@ private:
 
     // HF22: per-token balances — maps token_id → total amount held in unspent ZY outputs
     std::unordered_map<crypto::token_id, uint64_t> token_balances(uint32_t subaddr_index_major, bool strict) const;
+    // Whether a token output counts towards balance: unspent (strict: only a
+    // confirmed spend counts) and not frozen, the same rule balance() applies
+    // to native outputs.
+    bool is_token_balance_output(const transfer_details& td, bool strict) const;
 
     // HF22 + multisig: a token input needs a ZY_sig (CLSAG-GGX) and register, mint and
     // update need the owner's signature. Both need the whole spend key and have no
