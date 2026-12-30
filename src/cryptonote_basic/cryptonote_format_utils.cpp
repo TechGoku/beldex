@@ -172,6 +172,23 @@ namespace cryptonote
     return h;
   }
   //---------------------------------------------------------------
+  // Fills a bulletproof's V from the output commitments (mask / 8). The commitments come from
+  // whoever sent the tx: bytes that are not a curve point make this return false, not throw.
+  static bool fill_bulletproof_V(rct::keyV &V, const rct::ctkeyV &outPk)
+  {
+    V.resize(outPk.size());
+    try
+    {
+      for (size_t i = 0; i < outPk.size(); ++i)
+        V[i] = rct::scalarmultKey(outPk[i].mask, rct::INV_EIGHT);
+    }
+    catch (const std::exception &)
+    {
+      return false;
+    }
+    return true;
+  }
+
   bool expand_transaction_1(transaction &tx, bool base_only)
   {
     if (tx.version >= txversion::v2_ringct && !is_coinbase(tx))
@@ -227,9 +244,11 @@ namespace cryptonote
           }
           const size_t n_amounts = native_outputs;
           CHECK_AND_ASSERT_MES(n_amounts == rv.outPk.size(), false, "Internal error filling out V");
-          rv.p.bulletproofs_plus[0].V.resize(n_amounts);
-          for (size_t i = 0; i < n_amounts; ++i)
-            rv.p.bulletproofs_plus[0].V[i] = rct::scalarmultKey(rv.outPk[i].mask, rct::INV_EIGHT);
+          if (!fill_bulletproof_V(rv.p.bulletproofs_plus[0].V, rv.outPk))
+          {
+            LOG_PRINT_L1("Failed to parse transaction from blob, bad output commitment in tx " << get_transaction_hash(tx));
+            return false;
+          }
         }
         else if (bulletproof)
         {
@@ -251,9 +270,11 @@ namespace cryptonote
           }
           const size_t n_amounts = native_outputs;
           CHECK_AND_ASSERT_MES(n_amounts == rv.outPk.size(), false, "Internal error filling out V");
-          rv.p.bulletproofs[0].V.resize(n_amounts);
-          for (size_t i = 0; i < n_amounts; ++i)
-            rv.p.bulletproofs[0].V[i] = rct::scalarmultKey(rv.outPk[i].mask, rct::INV_EIGHT);
+          if (!fill_bulletproof_V(rv.p.bulletproofs[0].V, rv.outPk))
+          {
+            LOG_PRINT_L1("Failed to parse transaction from blob, bad output commitment in tx " << get_transaction_hash(tx));
+            return false;
+          }
         }
       }
     }

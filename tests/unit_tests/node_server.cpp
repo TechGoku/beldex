@@ -28,6 +28,10 @@
 //
 // Parts of this file are originally copyright (c) 2012-2013 The Cryptonote developers
 
+#include <functional>
+#include <optional>
+#include <unordered_set>
+
 #include "gtest/gtest.h"
 #include "cryptonote_core/cryptonote_core.h"
 #include "p2p/net_node.h"
@@ -54,7 +58,7 @@ public:
   bool init(const boost::program_options::variables_map& vm) {return true ;}
   bool deinit(){return true;}
   bool get_short_chain_history(std::list<crypto::hash>& ids) const { return true; }
-  bool have_block(const crypto::hash& id) const {return true;}
+  bool have_block(const crypto::hash& id) const { return !known_blocks || known_blocks->count(id); }
   std::pair<uint64_t, crypto::hash> get_blockchain_top() const { return {0, crypto::null_hash}; }
   std::vector<cryptonote::core::tx_verification_batch_info> parse_incoming_txs(const std::vector<cryptonote::blobdata>& tx_blobs, const cryptonote::tx_pool_options &opts) { return {}; }
   bool handle_parsed_txs(std::vector<cryptonote::core::tx_verification_batch_info> &parsed_txs, const cryptonote::tx_pool_options &opts, uint64_t *flash_rollback_height = nullptr) { if (flash_rollback_height) *flash_rollback_height = 0; return true; }
@@ -63,7 +67,32 @@ public:
   std::pair<std::vector<std::shared_ptr<cryptonote::flash_tx>>, std::unordered_set<crypto::hash>> parse_incoming_flashes(const std::vector<cryptonote::serializable_flash_metadata> &flashes) { return {}; }
   int add_flashes(const std::vector<std::shared_ptr<cryptonote::flash_tx>> &flashes) { return 0; }
   bool handle_incoming_block(const cryptonote::blobdata& block_blob, const cryptonote::block *block, cryptonote::block_verification_context& bvc, cryptonote::checkpoint_t const *checkpoint, bool update_miner_blocktemplate = true) { return true; }
-  bool handle_incoming_block(const cryptonote::blobdata& block_blob, const cryptonote::block *block, cryptonote::block_verification_context& bvc, cryptonote::checkpoint_t const *checkpoint, cryptonote::pool_supplement& extra_block_txs, bool update_miner_blocktemplate = true) { return true; }
+  bool handle_incoming_block(const cryptonote::blobdata& block_blob, const cryptonote::block *block, cryptonote::block_verification_context& bvc, cryptonote::checkpoint_t const *checkpoint, cryptonote::pool_supplement& extra_block_txs, bool update_miner_blocktemplate = true)
+  {
+    if (!known_blocks)
+      return true;
+    cryptonote::block b;
+    crypto::hash h;
+    if (!cryptonote::parse_and_validate_block_from_blob(block_blob, b, h))
+      throw std::runtime_error("test_core: unparsable block");
+    if (block_hook)
+      block_hook(b, extra_block_txs, bvc);
+    if (!bvc.m_verifivation_failed && !bvc.m_marked_as_orphaned)
+    {
+      known_blocks->insert(h);
+      blocks_added.push_back(h);
+    }
+    return true;
+  }
+  // Span tests (BELDEXAC-1482). With known_blocks set, have_block() answers from it and every
+  // block handled without failure is added to it. The hooks can throw or report failures; the
+  // block hook also sees the txs the block carried.
+  std::optional<std::unordered_set<crypto::hash>> known_blocks;
+  std::function<void(const cryptonote::block&, const cryptonote::pool_supplement&, cryptonote::block_verification_context&)> block_hook;
+  std::vector<crypto::hash> blocks_added;
+  std::function<bool(const std::vector<cryptonote::block_complete_entry>&)> prepare_hook;
+  bool process_spans = true; // false: queue received spans without adding them
+  uint64_t target_height = 1;
   int uptime_proofs_seen = 0;
   int btencoded_uptime_proofs_seen = 0;
   bool handle_uptime_proof(const cryptonote::NOTIFY_UPTIME_PROOF::request &proof, bool &my_uptime_proof_confirmation) { ++uptime_proofs_seen; return false; }
@@ -74,11 +103,11 @@ public:
   bool find_blockchain_supplement(const std::list<crypto::hash>& qblock_ids, cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY::request& resp){return true;}
   bool handle_get_blocks(cryptonote::NOTIFY_REQUEST_GET_BLOCKS::request& arg, cryptonote::NOTIFY_RESPONSE_GET_BLOCKS::request& rsp, cryptonote::cryptonote_connection_context& context){return true;}
   cryptonote::Blockchain &get_blockchain_storage() { throw std::runtime_error("Called invalid member function: please never call get_blockchain_storage on the TESTING class test_core."); }
-  bool get_test_drop_download() const {return true;}
+  bool get_test_drop_download() const { return process_spans; }
   bool get_test_drop_download_height() const {return true;}
-  bool prepare_handle_incoming_blocks(const std::vector<cryptonote::block_complete_entry>  &blocks_entry, std::vector<cryptonote::block> &blocks) { return true; }
+  bool prepare_handle_incoming_blocks(const std::vector<cryptonote::block_complete_entry>  &blocks_entry, std::vector<cryptonote::block> &blocks) { return prepare_hook ? prepare_hook(blocks_entry) : true; }
   bool cleanup_handle_incoming_blocks(bool force_sync = false) { return true; }
-  uint64_t get_target_blockchain_height() const { return 1; }
+  uint64_t get_target_blockchain_height() const { return target_height; }
   size_t get_block_sync_size(uint64_t height) const { return cryptonote::BLOCKS_SYNCHRONIZING_DEFAULT_COUNT; }
   virtual crypto::hash on_transaction_relayed(const cryptonote::blobdata& tx) { return crypto::null_hash; }
   cryptonote::network_type get_nettype() const { return cryptonote::MAINNET; }
@@ -185,6 +214,227 @@ TEST(uptime_proof_gate, dropped_before_the_handshake_handled_after)
   ctx.m_state = cryptonote::cryptonote_connection_context::state_normal;
   deliver(ctx);
   EXPECT_EQ(pr_core.btencoded_uptime_proofs_seen, 2);
+}
+
+// BELDEXAC-1482: a sync span that cannot be added must leave the block queue (the queue always
+// hands out its lowest filled span first, so a span left there blocks every later one), and only
+// the peer that sent it is dropped, not the connection whose reply started the adding.
+namespace
+{
+  struct recording_p2p : nodetool::p2p_endpoint_stub<cryptonote::cryptonote_connection_context>
+  {
+    std::map<epee::connection_id_t, cryptonote::cryptonote_connection_context*> peers;
+    std::vector<epee::connection_id_t> dropped;
+    int host_fails = 0;
+
+    bool invoke_notify_to_peer(int, const epee::span<const uint8_t>, const epee::net_utils::connection_context_base&) override { return true; }
+    bool drop_connection(const epee::net_utils::connection_context_base& c) override { dropped.push_back(c.m_connection_id); return true; }
+    bool add_host_fail(const epee::net_utils::network_address&) override { ++host_fails; return true; }
+    bool for_connection(const epee::connection_id_t& id, std::function<bool(cryptonote::cryptonote_connection_context&, nodetool::peerid_type)> f) override
+    {
+      auto it = peers.find(id);
+      return it != peers.end() && f(*it->second, 0);
+    }
+    bool was_dropped(const cryptonote::cryptonote_connection_context& c) const
+    {
+      return std::find(dropped.begin(), dropped.end(), c.m_connection_id) != dropped.end();
+    }
+  };
+
+  cryptonote::transaction span_tx(uint64_t tag)
+  {
+    cryptonote::transaction tx;
+    tx.version = cryptonote::txversion::v2_ringct;
+    tx.vin.emplace_back(cryptonote::txin_gen{tag});
+    return tx;
+  }
+
+  cryptonote::block_complete_entry span_entry(uint64_t height, const crypto::hash& prev, uint64_t tx_tag, cryptonote::block* out = nullptr)
+  {
+    cryptonote::block b{};
+    b.major_version = cryptonote::hf::hf7;
+    b.minor_version = 7;
+    b.timestamp = 1600000000 + height;
+    b.prev_id = prev;
+    b.miner_tx.version = cryptonote::txversion::v2_ringct;
+    b.miner_tx.vin.emplace_back(cryptonote::txin_gen{height});
+    const cryptonote::transaction tx = span_tx(tx_tag);
+    b.tx_hashes.push_back(cryptonote::get_transaction_hash(tx));
+    cryptonote::block_complete_entry e;
+    e.block = cryptonote::t_serializable_object_to_blob(b);
+    e.txs.push_back(cryptonote::t_serializable_object_to_blob(tx));
+    if (out)
+      *out = b;
+    return e;
+  }
+
+  crypto::hash entry_hash(const cryptonote::block_complete_entry& e)
+  {
+    cryptonote::block b;
+    crypto::hash h;
+    if (!cryptonote::parse_and_validate_block_from_blob(e.block, b, h))
+      throw std::runtime_error("unparsable test block");
+    return h;
+  }
+
+  // Peer A's span (height 10) is queued but not yet added. Peer B's span (height 20) then arrives
+  // and starts the adding, which reaches A's span first.
+  struct sync_span_test : ::testing::Test
+  {
+    test_core core;
+    cryptonote::t_cryptonote_protocol_handler<test_core> proto{core};
+    recording_p2p p2p;
+    const crypto::hash parent_a = crypto::rand<crypto::hash>();
+    const crypto::hash parent_b = crypto::rand<crypto::hash>();
+    cryptonote::cryptonote_connection_context a, b;
+    cryptonote::block_complete_entry a_entry = span_entry(10, parent_a, 1);
+    cryptonote::block_complete_entry b_entry = span_entry(20, parent_b, 2);
+
+    sync_span_test()
+    {
+      proto.set_p2p_endpoint(&p2p);
+      // above every peer's height, so nothing here asks for more chain or reports "synchronized"
+      // (both need a real blockchain)
+      core.target_height = 1000;
+      core.known_blocks.emplace();
+      core.known_blocks->insert(parent_a);
+      core.known_blocks->insert(parent_b);
+      // two incoming connections with their own ids and addresses
+      static_cast<epee::net_utils::connection_context_base&>(a) =
+          epee::net_utils::connection_context_base{epee::connection_id_t::random(), MAKE_IPV4_ADDRESS(10,0,0,1), true};
+      static_cast<epee::net_utils::connection_context_base&>(b) =
+          epee::net_utils::connection_context_base{epee::connection_id_t::random(), MAKE_IPV4_ADDRESS(10,0,0,2), true};
+      p2p.peers[a.m_connection_id] = &a;
+      p2p.peers[b.m_connection_id] = &b;
+    }
+
+    // what a peer sends after we asked it for exactly these blocks
+    void receive(cryptonote::cryptonote_connection_context& from, const std::vector<cryptonote::block_complete_entry>& entries)
+    {
+      from.m_state = cryptonote::cryptonote_connection_context::state_synchronizing;
+      from.m_last_request_time = std::chrono::steady_clock::now();
+      from.m_requested_objects.clear();
+      for (const auto& e : entries)
+        from.m_requested_objects.insert(entry_hash(e));
+      cryptonote::NOTIFY_RESPONSE_GET_BLOCKS::request arg{};
+      arg.blocks = entries;
+      arg.current_blockchain_height = 1;
+      const std::string blob = epee::serialization::store_t_to_binary(arg);
+      std::string out;
+      bool handled = false;
+      proto.handle_invoke_map(true, cryptonote::NOTIFY_RESPONSE_GET_BLOCKS::ID, epee::strspan<uint8_t>(blob), out, from, handled);
+    }
+
+    size_t spans_from(const cryptonote::cryptonote_connection_context& c) const
+    {
+      size_t n = 0;
+      proto.get_block_queue().foreach([&](const cryptonote::block_queue::span& sp) {
+        if (sp.connection_id == c.m_connection_id && !sp.blocks.empty())
+          ++n;
+        return true;
+      });
+      return n;
+    }
+
+    void run()
+    {
+      core.process_spans = false;
+      receive(a, {a_entry});
+      ASSERT_EQ(spans_from(a), 1u);
+      core.process_spans = true;
+      EXPECT_NO_THROW(receive(b, {b_entry}));
+    }
+
+    void expect_bad_span_gone(bool fail_score)
+    {
+      EXPECT_TRUE(p2p.was_dropped(a));
+      EXPECT_FALSE(p2p.was_dropped(b));
+      EXPECT_EQ(spans_from(a), 0u);
+      EXPECT_EQ(p2p.host_fails, fail_score ? 1 : 0);
+      EXPECT_TRUE(std::find(core.blocks_added.begin(), core.blocks_added.end(), entry_hash(a_entry)) == core.blocks_added.end());
+
+      // B keeps sending: everything it sent is added, in order, and it is never dropped
+      const auto b_next = span_entry(21, entry_hash(b_entry), 3);
+      EXPECT_NO_THROW(receive(b, {b_next}));
+      EXPECT_FALSE(p2p.was_dropped(b));
+      EXPECT_EQ(core.blocks_added, (std::vector<crypto::hash>{entry_hash(b_entry), entry_hash(b_next)}));
+    }
+  };
+}
+
+TEST_F(sync_span_test, exception_in_its_txs)
+{
+  // the block handler checks the txs the block carried
+  const crypto::hash a_tx = cryptonote::get_transaction_hash(span_tx(1));
+  core.block_hook = [&](const cryptonote::block&, const cryptonote::pool_supplement& txs, cryptonote::block_verification_context&) {
+    for (const auto& [id, tx] : txs)
+      if (id == a_tx)
+        throw std::runtime_error("ge_frombytes_vartime failed");
+  };
+  run();
+  expect_bad_span_gone(false);
+}
+
+TEST_F(sync_span_test, exception_in_a_block)
+{
+  core.block_hook = [&](const cryptonote::block& blk, const cryptonote::pool_supplement&, cryptonote::block_verification_context&) {
+    if (blk.prev_id == parent_a)
+      throw std::runtime_error("test exception");
+  };
+  run();
+  expect_bad_span_gone(false);
+}
+
+TEST_F(sync_span_test, prepare_fails)
+{
+  core.prepare_hook = [&](const std::vector<cryptonote::block_complete_entry>& entries) {
+    return entries.front().block != a_entry.block; // e.g. the same key image twice in A's span
+  };
+  run();
+  expect_bad_span_gone(false);
+}
+
+TEST_F(sync_span_test, checkpoint_that_does_not_parse)
+{
+  a_entry.checkpoint = "not a checkpoint";
+  run();
+  expect_bad_span_gone(true);
+}
+
+TEST_F(sync_span_test, txs_that_do_not_parse_are_never_queued)
+{
+  // refused on arrival, so the span never reaches the queue
+  a_entry.txs[0] = "not a transaction";
+  core.process_spans = false;
+  EXPECT_NO_THROW(receive(a, {a_entry}));
+  EXPECT_EQ(spans_from(a), 0u);
+  core.process_spans = true;
+  EXPECT_NO_THROW(receive(b, {b_entry}));
+  expect_bad_span_gone(false);
+}
+
+TEST_F(sync_span_test, block_verification_fails)
+{
+  core.block_hook = [&](const cryptonote::block& blk, const cryptonote::pool_supplement&, cryptonote::block_verification_context& bvc) {
+    if (blk.prev_id == parent_a)
+      bvc.m_verifivation_failed = true;
+  };
+  run();
+  expect_bad_span_gone(true);
+}
+
+TEST_F(sync_span_test, kept_when_stopping)
+{
+  // shutting down is the one way out that keeps the span
+  const auto first = span_entry(10, parent_a, 1);
+  const auto second = span_entry(11, entry_hash(first), 4);
+  core.block_hook = [&](const cryptonote::block&, const cryptonote::pool_supplement&, cryptonote::block_verification_context&) {
+    proto.stop();
+  };
+  EXPECT_NO_THROW(receive(a, {first, second}));
+  EXPECT_EQ(spans_from(a), 1u);
+  EXPECT_FALSE(p2p.was_dropped(a));
+  EXPECT_EQ(core.blocks_added.size(), 1u);
 }
 
 TEST(ban, add)

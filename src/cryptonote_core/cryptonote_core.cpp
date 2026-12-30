@@ -1220,8 +1220,21 @@ namespace cryptonote
       if (!tx_info[n].result || tx_info[n].already_have)
         continue;
 
-      if (const auto semantics = check_tx_semantic(tx_info[n].tx, kept_by_block, network_version);
-          semantics != semantic_check_result::ok)
+      semantic_check_result semantics;
+      try
+      {
+        semantics = check_tx_semantic(tx_info[n].tx, kept_by_block, network_version);
+      }
+      catch (const std::exception &e)
+      {
+        // Refuse the tx, but do not cache it: the cause of an exception is not
+        // known to be the tx's own bytes.
+        MERROR_VER("Exception in the semantic checks of tx " << tx_info[n].tx_hash << ": " << e.what());
+        tx_info[n].tvc.m_verifivation_failed = true;
+        tx_info[n].result = false;
+        continue;
+      }
+      if (semantics != semantic_check_result::ok)
       {
         // A failure that depends on chain state (bad_contextual) refuses the
         // tx for this delivery only: caching it would keep refusing the tx,
@@ -2047,10 +2060,12 @@ namespace cryptonote
   //-----------------------------------------------------------------------------------------------
   bool core::check_tx_inputs_keyimages_domain(const transaction& tx)
   {
-    std::unordered_set<crypto::key_image> ki;
     for(const auto& in: tx.vin)
     {
-      if (!(rct::scalarmultKey(rct::ki2rct(get_input_key_image(in)), rct::curveOrder()) == rct::identity()))
+      // Same test as multiplying by the curve order and comparing with the
+      // identity, but bytes that are not a point give false instead of an
+      // exception.
+      if (!rct::isInMainSubgroup(rct::ki2rct(get_input_key_image(in))))
         return false;
     }
     return true;
@@ -2343,8 +2358,18 @@ namespace cryptonote
   bool core::prepare_handle_incoming_blocks(const std::vector<block_complete_entry> &blocks_entry, std::vector<block> &blocks)
   {
     m_incoming_tx_lock.lock();
-    if (!m_blockchain_storage.prepare_handle_incoming_blocks(blocks_entry, blocks))
+    bool ok = false;
+    try
     {
+      ok = m_blockchain_storage.prepare_handle_incoming_blocks(blocks_entry, blocks);
+    }
+    catch (const std::exception &e)
+    {
+      MERROR("Exception in prepare_handle_incoming_blocks: " << e.what());
+    }
+    if (!ok)
+    {
+      // Releases the locks prepare took, also when it threw.
       cleanup_handle_incoming_blocks(false);
       return false;
     }

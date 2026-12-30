@@ -1071,6 +1071,17 @@ namespace cryptonote
      static semantic_check_result check_tx_semantic_rules(const transaction& tx, bool kept_by_block,
          hf network_version, uint64_t block_weight_limit);
 
+     /**
+      * @brief verify that each input key image in a transaction is in
+      * the valid domain: a curve point in the prime-order subgroup
+      *
+      * @param tx the transaction to check
+      *
+      * @return false if any key image is not in the valid domain (including
+      * bytes that are not a curve point at all), otherwise true; never throws
+      */
+     static bool check_tx_inputs_keyimages_domain(const transaction& tx);
+
  private:
 
      /**
@@ -1130,16 +1141,6 @@ namespace cryptonote
       * @return false if any ring uses duplicate members, true otherwise
       */
      static bool check_tx_inputs_ring_members_diff(const transaction& tx);
-
-     /**
-      * @brief verify that each input key image in a transaction is in
-      * the valid domain
-      *
-      * @param tx the transaction to check
-      *
-      * @return false if any key image is not in the valid domain, otherwise true
-      */
-     static bool check_tx_inputs_keyimages_domain(const transaction& tx);
 
      /**
       * @brief checks free disk space

@@ -1432,6 +1432,17 @@ namespace cryptonote
           if (!starting) m_last_add_end_time = std::chrono::steady_clock::now();
         };
 
+        // Drops the peer that sent a span, which need not be this connection, together with all
+        // of its spans.
+        auto drop_span_sender = [this, &context](const connection_id_t& sender, bool add_fail, std::string_view why) {
+          if (!m_p2p->for_connection(sender, [&](cryptonote_connection_context& context, nodetool::peerid_type) -> bool {
+                LOG_ERROR_CCONTEXT(why << ", dropping connection");
+                drop_connection(context, add_fail, true);
+                return true;
+              }))
+            LOG_ERROR_CCONTEXT("span connection id not found");
+        };
+
         while (1)
         {
           const uint64_t previous_height = m_core.get_current_blockchain_height();
@@ -1536,11 +1547,19 @@ namespace cryptonote
           if (!m_core.prepare_handle_incoming_blocks(blocks, pblocks))
           {
             LOG_ERROR_CCONTEXT("Failure in prepare_handle_incoming_blocks");
-            return 1;
+            if (m_stopping)
+              return 1;
+            // Usually the span's own content (e.g. the same tx or key image twice): it would fail
+            // the same way every time, so it must not stay at the front of the queue.
+            m_block_queue.remove_spans(span_connection_id, start_height);
+            drop_span_sender(span_connection_id, false, "Failed to prepare the blocks of a span");
+            continue;
           }
 
           {
-            bool remove_spans = false;
+            // Every way out of this block discards the span, unless it sets this to false on
+            // purpose: a span left in the queue is the first one tried again, for ever.
+            bool remove_spans = true;
             BELDEX_DEFER
             {
               if (!m_core.cleanup_handle_incoming_blocks())
@@ -1560,84 +1579,90 @@ namespace cryptonote
             auto block_process_time_full = 0ns;
             auto transactions_process_time_full = 0ns;
             size_t num_txs = 0, blockidx = 0;
-            for(const block_complete_entry& block_entry: blocks)
+            try
             {
-              if (m_stopping)
-                return 1;
-
-              // process transactions
-              auto transactions_process_start = std::chrono::steady_clock::now();
-              num_txs += block_entry.txs.size();
-              // the block's txs stay out of the pool until the block is accepted
-              pool_supplement block_txs;
-              const bool supplement_ok = pblocks.empty()
-                  ? make_full_pool_supplement_from_block_entry(block_entry, block_txs)
-                  : make_full_pool_supplement_from_block_entry(block_entry, pblocks[blockidx], block_txs);
-              if (!supplement_ok)
+              for(const block_complete_entry& block_entry: blocks)
               {
-                if (!m_p2p->for_connection(span_connection_id, [&](cryptonote_connection_context& context, nodetool::peerid_type peer_id) -> bool{
-                  LOG_ERROR_CCONTEXT("transaction parsing failed for one or more txs in NOTIFY_RESPONSE_GET_BLOCKS, dropping connection");
-                  drop_connection(context, false, true);
-                  return 1;
-                }))
-                  LOG_ERROR_CCONTEXT("span connection id not found");
-
-                remove_spans = true;
-                return 1;
-              }
-              transactions_process_time_full += std::chrono::steady_clock::now() - transactions_process_start;
-
-              //
-              // NOTE: Checkpoint parsing
-              //
-              checkpoint_t checkpoint_allocated_on_stack_;
-              checkpoint_t *checkpoint = nullptr;
-              if (block_entry.checkpoint.size())
-              {
-                // TODO(doyle): It's wasteful to have to parse the checkpoint to
-                // figure out the height when at some point during the syncing
-                // step we know exactly what height the block entries are for
-
-                if (!t_serializable_object_from_blob(checkpoint_allocated_on_stack_, block_entry.checkpoint))
+                if (m_stopping)
                 {
-                  MERROR("Checkpoint blob available but failed to parse");
-                  return false;
+                  remove_spans = false;
+                  return 1;
                 }
 
-                checkpoint = &checkpoint_allocated_on_stack_;
-              }
-
-              // process block
-
-              auto block_process_start = std::chrono::steady_clock::now();
-              block_verification_context bvc{};
-
-              m_core.handle_incoming_block(block_entry.block, pblocks.empty() ? NULL : &pblocks[blockidx], bvc, checkpoint, block_txs, false); // <--- process block
-
-              if (bvc.m_verifivation_failed || bvc.m_marked_as_orphaned)
-              {
-                if (!m_p2p->for_connection(span_connection_id, [&](cryptonote_connection_context& context, nodetool::peerid_type peer_id)->bool{
-                  char const *ERR_MSG =
-                      bvc.m_verifivation_failed
-                          ? "Block verification failed, dropping connection"
-                          : "Block received at sync phase was marked as orphaned, dropping connection";
-
-                  LOG_PRINT_CCONTEXT_L1(ERR_MSG);
-                  drop_connection(context, true, true);
+                // process transactions
+                auto transactions_process_start = std::chrono::steady_clock::now();
+                num_txs += block_entry.txs.size();
+                // the block's txs stay out of the pool until the block is accepted
+                pool_supplement block_txs;
+                const bool supplement_ok = pblocks.empty()
+                    ? make_full_pool_supplement_from_block_entry(block_entry, block_txs)
+                    : make_full_pool_supplement_from_block_entry(block_entry, pblocks[blockidx], block_txs);
+                if (!supplement_ok)
+                {
+                  drop_span_sender(span_connection_id, false, "transaction parsing failed for one or more txs in NOTIFY_RESPONSE_GET_BLOCKS");
                   return 1;
-                }))
-                  LOG_ERROR_CCONTEXT("span connection id not found");
+                }
+                transactions_process_time_full += std::chrono::steady_clock::now() - transactions_process_start;
 
-                remove_spans = true;
-                return 1;
-              }
+                //
+                // NOTE: Checkpoint parsing
+                //
+                checkpoint_t checkpoint_allocated_on_stack_;
+                checkpoint_t *checkpoint = nullptr;
+                if (block_entry.checkpoint.size())
+                {
+                  // TODO(doyle): It's wasteful to have to parse the checkpoint to
+                  // figure out the height when at some point during the syncing
+                  // step we know exactly what height the block entries are for
 
-              block_process_time_full += std::chrono::steady_clock::now() - block_process_start;
-              ++blockidx;
+                  if (!t_serializable_object_from_blob(checkpoint_allocated_on_stack_, block_entry.checkpoint))
+                  {
+                    drop_span_sender(span_connection_id, true, "Checkpoint blob available but failed to parse");
+                    return 1;
+                  }
 
-            } // each download block
+                  checkpoint = &checkpoint_allocated_on_stack_;
+                }
 
-            remove_spans = true;
+                // process block
+
+                auto block_process_start = std::chrono::steady_clock::now();
+                block_verification_context bvc{};
+
+                m_core.handle_incoming_block(block_entry.block, pblocks.empty() ? NULL : &pblocks[blockidx], bvc, checkpoint, block_txs, false); // <--- process block
+
+                if (bvc.m_verifivation_failed || bvc.m_marked_as_orphaned)
+                {
+                  if (!m_p2p->for_connection(span_connection_id, [&](cryptonote_connection_context& context, nodetool::peerid_type peer_id)->bool{
+                    char const *ERR_MSG =
+                        bvc.m_verifivation_failed
+                            ? "Block verification failed, dropping connection"
+                            : "Block received at sync phase was marked as orphaned, dropping connection";
+
+                    LOG_PRINT_CCONTEXT_L1(ERR_MSG);
+                    drop_connection(context, true, true);
+                    return 1;
+                  }))
+                    LOG_ERROR_CCONTEXT("span connection id not found");
+
+                  return 1;
+                }
+
+                block_process_time_full += std::chrono::steady_clock::now() - block_process_start;
+                ++blockidx;
+
+              } // each download block
+            }
+            catch (const std::exception &e)
+            {
+              // Whatever threw, the span must not stay at the front of the queue (the deferred
+              // clean-up discards it), and only the peer that sent it is dropped. The cause may
+              // be local, so no fail score.
+              drop_span_sender(span_connection_id, false,
+                  "Exception while adding blocks " + std::to_string(start_height) + "-" + std::to_string(start_height + blocks.size() - 1) + ": " + e.what());
+              continue;
+            }
+
             MDEBUG(context << "Block process time (" << blocks.size() << " blocks, " << num_txs << " txs): " <<
                     tools::friendly_duration(block_process_time_full + transactions_process_time_full) << " (" <<
                     tools::friendly_duration(transactions_process_time_full) << "+" <<
