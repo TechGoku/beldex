@@ -758,13 +758,11 @@ void process_flash_signatures(QnetState &qnet, const std::shared_ptr<flash_tx> &
         if (flash_tx_body && cryptonote::is_token_operation_tx(flash_tx_body->type)) {
             MWARNING("Not recording quorum approval for token operation tx " << btx.get_txhash()
                      << " (tx type " << flash_tx_body->type << "): token operations cannot be flash transactions");
-        } else {
+        } else if (!flash_tx_body) {
+            MWARNING("Not recording quorum approval for flash tx " << btx.get_txhash() << ": its transaction is not available");
+        } else if (qnet.core.add_quorum_approved_flash(btxptr, *flash_tx_body)) {
             MINFO("Accumulated enough signatures for flash tx: enabling tx relay");
             auto &pool = qnet.core.get_pool();
-            {
-                auto lock = pool.flash_unique_lock();
-                pool.add_existing_flash(btxptr);
-            }
             pool.set_relayable({{btx.get_txhash()}});
             qnet.core.relay_txpool_transactions();
         }

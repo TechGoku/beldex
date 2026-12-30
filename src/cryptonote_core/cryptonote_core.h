@@ -319,9 +319,9 @@ namespace cryptonote
      /**
       * @brief adds incoming flashes into the flash pool.
       *
-      * This is for use with mempool txes or txes in recently mined blocks, though this is not
-      * checked.  In the given input, only flashes with `approved()` status will be added; any
-      * without full approval will be skipped.  Any flashes that are already stored will also be
+      * This is for use with mempool txes or txes in recently mined blocks: a flash whose tx is
+      * neither in the pool nor mined is skipped.  In the given input, only flashes with
+      * `approved()` status will be added; any without full approval will be skipped.  Any flashes that are already stored will also be
       * skipped.  Typically this is used after `parse_incoming_flashes`.
       *
       * @param flashes vector of flashes, typically from parse_incoming_flashes.
@@ -330,6 +330,22 @@ namespace cryptonote
       * possible for no flashes to be added if all already exist.
       */
      int add_flashes(const std::vector<std::shared_ptr<flash_tx>> &flashes);
+
+     /**
+      * @brief records the approval of a flash this node, as a flash quorum member, saw its quorum
+      * sign
+      *
+      * The approval is recorded only with its tx: a tx not in our pool or chain yet (one we refused
+      * to sign, e.g. because a conflicting tx is in our pool) is first added as an approved flash,
+      * which evicts pooled conflicts. If it cannot be added, nothing is recorded; flash sync brings
+      * the tx with its signatures later. Token operations are never recorded.
+      *
+      * @param flash the approved flash
+      * @param tx its transaction
+      *
+      * @return true if the approval is recorded (now or before) with its tx in the pool or chain
+      */
+     bool add_quorum_approved_flash(const std::shared_ptr<flash_tx> &flash, const transaction &tx);
 
      /**
       * @brief handles an incoming flash transaction by dispatching it to the master node network

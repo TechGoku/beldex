@@ -1614,21 +1614,31 @@ namespace cryptonote
     if (flashes.empty())
       return added;
 
+    // A flash is recorded only with its tx in the pool or the chain. Signatures for a tx we do not
+    // have would mark it as a flash we already hold: its body arriving later with the signatures
+    // would get no approval, it would lose to a conflicting tx in our pool, and we would never ask
+    // for it again.
+    //
     // Token operations are never flash-eligible (see handle_flash in
     // quorumnet.cpp). Drop any claimed approval for one before recording it,
     // so a signature set produced by an old-version or misbehaving quorum
     // cannot give a token operation flash status (reported to peers and
-    // defended against conflicting txs) on this node. The pool is consulted
-    // before taking the flash lock: add_flashes runs after the txs
-    // themselves were handled, so a known tx is in the pool by now; an
-    // unknown one keeps its signature data harmlessly and is caught by
-    // handle_parsed_txs when its body arrives.
+    // defended against conflicting txs) on this node. The pool and the chain
+    // are consulted before taking the flash lock: add_flashes runs after the
+    // txs themselves were handled, so a tx that arrived with its signatures
+    // is in the pool by now.
     std::vector<std::shared_ptr<flash_tx>> eligible;
     eligible.reserve(flashes.size());
     for (auto &b : flashes)
     {
       cryptonote::blobdata blob;
-      if (m_mempool.get_transaction(b->get_txhash(), blob))
+      const bool pooled = m_mempool.get_transaction(b->get_txhash(), blob);
+      if (!pooled && !m_blockchain_storage.have_tx(b->get_txhash()))
+      {
+        MDEBUG("Not recording flash signatures for tx " << b->get_txhash() << ": the tx is neither in the pool nor mined");
+        continue;
+      }
+      if (pooled)
       {
         cryptonote::transaction tx;
         crypto::hash hash;
@@ -1656,6 +1666,40 @@ namespace cryptonote
     }
 
     return added;
+  }
+  //-----------------------------------------------------------------------------------------------
+  bool core::add_quorum_approved_flash(const std::shared_ptr<flash_tx> &flash, const transaction &tx)
+  {
+    const crypto::hash txid = flash->get_txhash();
+    if (get_transaction_hash(tx) != txid)
+    {
+      MERROR("Not recording quorum approval for flash tx " << txid << ": the transaction given has another hash");
+      return false;
+    }
+    if (is_token_operation_tx(tx.type))
+    {
+      MWARNING("Not recording quorum approval for token operation tx " << txid << ": token operations cannot be flash transactions");
+      return false;
+    }
+
+    if (!m_mempool.have_tx(txid) && !m_blockchain_storage.have_tx(txid))
+    {
+      // Typically a tx this quorum member refused to sign, e.g. because a conflicting tx is in its
+      // pool. Added as an approved flash it evicts that conflict; if it cannot be added, recording
+      // the approval would only leave a flash without its tx.
+      tx_verification_context tvc{};
+      if (!handle_incoming_tx(tx_to_blob(tx), tvc, tx_pool_options::new_flash(true /*approved*/, m_blockchain_storage.get_network_version())))
+      {
+        MWARNING("Flash tx " << txid << " is approved by its quorum but cannot be added to our pool ("
+                 << print_tx_verification_context(tvc) << "); not recording the approval, flash sync will bring it again");
+        return false;
+      }
+    }
+
+    auto lock = m_mempool.flash_unique_lock();
+    if (m_mempool.add_existing_flash(flash))
+      long_poll_trigger(m_mempool);
+    return true;
   }
   //-----------------------------------------------------------------------------------------------
   std::future<std::pair<flash_result, std::string>> core::handle_flash_tx(const std::string &tx_blob)
