@@ -1472,7 +1472,8 @@ namespace cryptonote
     std::vector<uint8_t> want(flashes.size(), false); // Really bools, but std::vector<bool> is broken.
     size_t want_count = 0;
     // Step 1: figure out which referenced transactions we want to keep:
-    // - unknown tx (typically an incoming flash)
+    // - unknown tx (typically an incoming flash), reported in missing_txs so that the caller only
+    //   stores the signatures if the tx itself arrives alongside them
     // - in mempool without flash sigs (it's possible to get the tx before the flash signatures)
     // - in a recent, still-mutable block with flash sigs (can happen when syncing blocks before
     // retrieving flash signatures)
@@ -1492,6 +1493,8 @@ namespace cryptonote
         {
           want[i] = true;
           want_count++;
+          if (tx_block_heights[i] == 0 && !db.txpool_has_tx(hashes[i]))
+            missing_txs.insert(hashes[i]);
         }
       }
     }

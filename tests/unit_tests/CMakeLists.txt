@@ -98,6 +98,7 @@ add_executable(unit_tests
   token_proofs.cpp
   token_output_index.cpp
   token_pool.cpp
+  flash_parse.cpp
   pool_supplement.cpp
   token_cold_import.cpp
   token_display_info.cpp
