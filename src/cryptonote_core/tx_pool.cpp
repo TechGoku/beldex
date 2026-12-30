@@ -387,11 +387,20 @@ namespace cryptonote
       return false;
     }
 
+    // A tx signed before the privacy-token fork also pays the pre-fork fee, so that rate is allowed
+    // during the grace window. Which message it was signed over is only known after the input check
+    // below, where the allowance is withdrawn from any other tx.
+    bool pays_pre_fork_fee = false;
     if (!opts.kept_by_block && tx.is_transfer() && !m_blockchain.check_fee(tx_weight, tx.vout.size(), fee, burned, opts))
     {
-      tvc.m_verifivation_failed = true;
-      tvc.m_fee_too_low = true;
-      return false;
+      pays_pre_fork_fee = m_blockchain.in_legacy_rct_window() &&
+          m_blockchain.check_fee(tx_weight, tx.vout.size(), fee, burned, opts, true /*pre_fork_rate*/);
+      if (!pays_pre_fork_fee)
+      {
+        tvc.m_verifivation_failed = true;
+        tvc.m_fee_too_low = true;
+        return false;
+      }
     }
 
     size_t tx_weight_limit = get_transaction_weight_limit(hf_version);
@@ -509,6 +518,12 @@ namespace cryptonote
       tvc.m_verbose_error = "flash transactions must be signed in the current ringct format";
       tvc.m_verifivation_failed = true;
       tvc.m_invalid_input = true;
+      return false;
+    }
+    if (inputs_okay && pays_pre_fork_fee && !tvc.m_legacy_rct_message)
+    {
+      LOG_PRINT_L1("Refusing tx " << id << ": fee too low for a tx signed after the fork");
+      tvc.m_fee_too_low = true;
       return false;
     }
     const bool non_standard_tx = !tx.is_transfer();

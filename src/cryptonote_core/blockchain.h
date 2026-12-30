@@ -680,9 +680,18 @@ namespace cryptonote
      * @param burned the amount of coin burned in this tx
      * @param opts transaction pool options used to pass through required fee/burn amounts
      *
+     * @param pre_fork_rate check against the fee rate from before the privacy-token fork; only for
+     * a tx signed over the pre-fork ringct message, while in_legacy_rct_window()
+     *
      * @return true if the fee is enough, false otherwise
      */
-    bool check_fee(size_t tx_weight, size_t tx_outs, uint64_t fee, uint64_t burned, const tx_pool_options &opts) const;
+    bool check_fee(size_t tx_weight, size_t tx_outs, uint64_t fee, uint64_t burned, const tx_pool_options &opts, bool pre_fork_rate = false) const;
+
+    /**
+     * @brief whether the next block is one of the LEGACY_RCT_MESSAGE_GRACE_BLOCKS blocks after the
+     * privacy-token fork
+     */
+    bool in_legacy_rct_window() const;
 
     /**
      * @brief check that a transaction's outputs conform to current standards

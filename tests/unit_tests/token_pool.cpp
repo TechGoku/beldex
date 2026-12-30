@@ -640,9 +640,10 @@ protected:
     }
   }
   // Alice spends coins[real] to Bob, signed the way a wallet does at `version`.
-  transaction spend(size_t real, hf version)
+  // `paid` is the whole fee and `burn` the part of it that is burned.
+  transaction spend(size_t real, hf version, uint64_t paid = 20 * beldex::COIN, uint64_t burn = 15 * beldex::COIN)
   {
-    constexpr uint64_t SEND = 10 * beldex::COIN, PAID = 20 * beldex::COIN, BURN = 15 * beldex::COIN;
+    constexpr uint64_t SEND = 10 * beldex::COIN;
     const auto& bob_addr = bob.get_keys().m_account_address;
     const auto& alice_addr = alice.get_keys().m_account_address;
     tx_source_entry src{};
@@ -654,13 +655,13 @@ protected:
     src.amount = AMOUNT;
     src.rct = true;
     src.mask = rct::identity();
-    const tx_destination_entry change{AMOUNT - SEND - PAID, alice_addr, false};
+    const tx_destination_entry change{AMOUNT - SEND - paid, alice_addr, false};
     std::vector<tx_destination_entry> destinations{{SEND, bob_addr, false}, change};
     std::vector<tx_source_entry> sources{src};
     beldex_construct_tx_params params;
     params.hf_version = version;
     params.tx_type = txtype::standard;
-    params.burn_fixed = BURN;
+    params.burn_fixed = burn;
     transaction built;
     crypto::secret_key tx_key;
     std::vector<crypto::secret_key> additional_tx_keys;
@@ -668,6 +669,21 @@ protected:
             change, {}, built, 0, tx_key, additional_tx_keys, {rct::RangeProofType::PaddedBulletproof, 4}, nullptr, params))
       throw std::runtime_error("Cannot build a transfer");
     return reload(built);
+  }
+  // The smallest miner fee the rate from before the fork asks of a transfer like spend()'s. Only
+  // meaningful while the chain is still before the fork.
+  uint64_t pre_fork_fee()
+  {
+    const auto rate = chain.get_dynamic_base_fee_estimate(0);
+    const auto weight = get_transaction_weight(spend(0, OLD));
+    const auto mask = Blockchain::get_fee_quantization_mask();
+    return (weight * rate.first + 2 * rate.second + mask - 1) / mask * mask;
+  }
+  bool refused_for_fee(const transaction& in, tx_pool_options opts = tx_pool_options::from_peer())
+  {
+    transaction copy = reload(in);
+    tx_verification_context tvc{};
+    return !pool.add_tx(copy, tvc, opts, chain.get_network_version()) && tvc.m_fee_too_low;
   }
   // As a node receives it.
   static transaction reload(const transaction& in)
@@ -802,6 +818,37 @@ TEST_F(LegacyRctWindow, FlashApprovedBeforeTheForkStaysMinable)
     grow_to(height);
     EXPECT_TRUE(in_template(flash)) << height;
   }
+}
+
+// A tx signed before the fork pays the pre-fork fee, so that rate is taken for it during the window.
+TEST_F(LegacyRctWindow, PreForkFeeIsAcceptedForOldSignaturesInTheWindow)
+{
+  const uint64_t fee = pre_fork_fee();
+  const auto first = spend(0, OLD, fee, 0), last = spend(1, OLD, fee, 0);
+  // A flash burns twice the miner fee on top of it.
+  const auto flash = spend(2, OLD, 3 * fee, 2 * fee);
+
+  grow_to(FORK);
+  EXPECT_TRUE(relay(first));
+  EXPECT_TRUE(relay(flash, tx_pool_options::new_flash(/*approved=*/true, NEW)));
+  EXPECT_TRUE(in_template(first));
+  EXPECT_TRUE(in_template(flash));
+  grow_to(WINDOW_END - 1);
+  EXPECT_TRUE(relay(last));
+}
+
+// Nothing else gets the pre-fork rate.
+TEST_F(LegacyRctWindow, PreForkFeeIsRefusedOtherwise)
+{
+  const uint64_t fee = pre_fork_fee();
+  const auto current = spend(0, NEW, fee, 0), late = spend(1, OLD, fee, 0), too_low = spend(2, OLD, fee / 2, 0);
+
+  grow_to(FORK);
+  EXPECT_TRUE(refused_for_fee(current));
+  EXPECT_TRUE(refused_for_fee(too_low));
+  EXPECT_FALSE(pool.have_tx(get_transaction_hash(current)));
+  grow_to(WINDOW_END);
+  EXPECT_TRUE(refused_for_fee(late));
 }
 
 // When the window closes, the txs it strands leave the pool and the flash list, so the sender can

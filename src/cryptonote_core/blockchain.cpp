@@ -4061,11 +4061,7 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
       const bool hash_bulletproof_plus = hf_version >= feature::PRIVACY_TOKENS;
       bool allow_legacy_message = false;
       if (hash_bulletproof_plus && !tx_has_privacy_token_content(tx))
-      {
-        const auto fork_height = hard_fork_begins(m_nettype, feature::PRIVACY_TOKENS);
-        allow_legacy_message = fork_height &&
-            get_current_blockchain_height() < *fork_height + LEGACY_RCT_MESSAGE_GRACE_BLOCKS;
-      }
+        allow_legacy_message = in_legacy_rct_window();
       if (!rct::verRctNonSemanticsSimple(rv, hash_bulletproof_plus, allow_legacy_message, &tvc.m_legacy_rct_message))
       {
         MERROR_VER("Failed to check ringct signatures!");
@@ -4552,7 +4548,15 @@ byte_and_output_fees Blockchain::get_dynamic_base_fee(uint64_t block_reward, siz
 }
 
 //------------------------------------------------------------------
-bool Blockchain::check_fee(size_t tx_weight, size_t tx_outs, uint64_t fee, uint64_t burned, const tx_pool_options &opts) const
+bool Blockchain::in_legacy_rct_window() const
+{
+  if (get_network_version() < feature::PRIVACY_TOKENS)
+    return false;
+  const auto fork_height = hard_fork_begins(m_nettype, feature::PRIVACY_TOKENS);
+  return fork_height && get_current_blockchain_height() < *fork_height + LEGACY_RCT_MESSAGE_GRACE_BLOCKS;
+}
+//------------------------------------------------------------------
+bool Blockchain::check_fee(size_t tx_weight, size_t tx_outs, uint64_t fee, uint64_t burned, const tx_pool_options &opts, bool pre_fork_rate) const
 {
   const hf version = get_network_version();
   const uint64_t blockchain_height = get_current_blockchain_height();
@@ -4567,7 +4571,8 @@ bool Blockchain::check_fee(size_t tx_weight, size_t tx_outs, uint64_t fee, uint6
   if (version >= feature::PER_BYTE_FEE)
   {
     const bool use_long_term_median_in_fee = version >= feature::LONG_TERM_BLOCK_WEIGHT;
-    auto fees = get_dynamic_base_fee(base_reward, use_long_term_median_in_fee ? std::min<uint64_t>(median, m_long_term_effective_median_block_weight) : median, version);
+    auto fees = get_dynamic_base_fee(base_reward, use_long_term_median_in_fee ? std::min<uint64_t>(median, m_long_term_effective_median_block_weight) : median,
+        pre_fork_rate ? hf::hf21_bulletproof_plus : version);
     MDEBUG("Using " << print_money(fees.first) << "/byte + " << print_money(fees.second) << "/out fee");
     needed_fee = tx_weight * fees.first + tx_outs * fees.second;
     // quantize fee up to 8 decimals
