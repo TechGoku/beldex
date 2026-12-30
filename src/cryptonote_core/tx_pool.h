@@ -396,10 +396,12 @@ namespace cryptonote
      * registration_governance_fee is guaranteed to come back 0. Last-resort escape hatch for
      * create_block_template_internal: a block WITHOUT the registrations is always preferable to
      * no block at all, since failing to build a template stops the whole network.
+     * @param without_txs select no tx at all: the template is an empty block, and expected_reward
+     * is the empty-block reward.
      *
      * @return true
      */
-    bool fill_block_template(block &bl, size_t median_weight, uint64_t already_generated_coins, size_t &total_weight, uint64_t &raw_fee, uint64_t &expected_reward, hf version, uint64_t height, uint64_t &registration_governance_fee, bool exclude_token_registrations = false);
+    bool fill_block_template(block &bl, size_t median_weight, uint64_t already_generated_coins, size_t &total_weight, uint64_t &raw_fee, uint64_t &expected_reward, hf version, uint64_t height, uint64_t &registration_governance_fee, bool exclude_token_registrations = false, bool without_txs = false);
 
     /**
      * @brief get a list of all transactions in the pool
@@ -487,7 +489,8 @@ namespace cryptonote
      *
      * @param hashes - tx hashes of desired transactions
      * @param txblobs - vector of blobdata (i.e. std::strings) to which found blobs should be
-     * appended.  The vector is *not* cleared of existing values.
+     * appended.  The vector is *not* cleared of existing values.  A hash that is not in the
+     * pool appends nothing.
      *
      * @return number of transactions added to txblobs
      */

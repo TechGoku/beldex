@@ -72,6 +72,7 @@ add_executable(unit_tests
   wallet_block_linkage.cpp
   bt_depth_limits.cpp
   key_image_domain.cpp
+  pos_template_txs.cpp
   coinbase_zero_payouts.cpp
   net.cpp
   node_server.cpp

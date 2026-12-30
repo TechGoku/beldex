@@ -1494,6 +1494,11 @@ const std::string POS_TAG_RANDOM_VALUE          = "v";
 const std::string POS_TAG_RANDOM_VALUE_HASH     = "x";
 const std::string POS_TAG_FINAL_BLOCK_SIGNATURE = "z";
 
+// POS.template_txs request fields, in sorted order
+const std::string POS_TAG_TOP_HASH  = "h";
+//                POS_TAG_BLOCK_ROUND  "r"
+const std::string POS_TAG_TX_HASHES = "w";
+
 const std::string POS_CMD_CATEGORY               = "POS";
 const std::string POS_CMD_VALIDATOR_BITSET       = "validator_bitset";
 const std::string POS_CMD_VALIDATOR_BIT          = "validator_bit";
@@ -1501,12 +1506,14 @@ const std::string POS_CMD_BLOCK_TEMPLATE         = "block_template";
 const std::string POS_CMD_RANDOM_VALUE_HASH      = "random_value_hash";
 const std::string POS_CMD_RANDOM_VALUE           = "random_value";
 const std::string POS_CMD_SIGNED_BLOCK           = "signed_block";
+const std::string POS_CMD_TEMPLATE_TXS           = "template_txs";
 const std::string POS_CMD_SEND_VALIDATOR_BITSET  = POS_CMD_CATEGORY + "." + POS_CMD_VALIDATOR_BITSET;
 const std::string POS_CMD_SEND_VALIDATOR_BIT     = POS_CMD_CATEGORY + "." + POS_CMD_VALIDATOR_BIT;
 const std::string POS_CMD_SEND_BLOCK_TEMPLATE    = POS_CMD_CATEGORY + "." + POS_CMD_BLOCK_TEMPLATE;
 const std::string POS_CMD_SEND_RANDOM_VALUE_HASH = POS_CMD_CATEGORY + "." + POS_CMD_RANDOM_VALUE_HASH;
 const std::string POS_CMD_SEND_RANDOM_VALUE      = POS_CMD_CATEGORY + "." + POS_CMD_RANDOM_VALUE;
 const std::string POS_CMD_SEND_SIGNED_BLOCK      = POS_CMD_CATEGORY + "." + POS_CMD_SIGNED_BLOCK;
+const std::string POS_CMD_REQUEST_TEMPLATE_TXS   = POS_CMD_CATEGORY + "." + POS_CMD_TEMPLATE_TXS;
 
 void POS_relay_message_to_quorum(void *self, POS::message const &msg, master_nodes::quorum const &quorum, bool block_producer)
 {
@@ -1673,6 +1680,64 @@ void handle_POS_block_template(Message &m, QnetState &qnet)
   qnet.omq.job([&qnet, data = std::move(msg)]() { POS::handle_message(&qnet, data); }, qnet.core.POS_thread_id());
 }
 
+// Sent by a validator whose pool lacks txs of the round's block template: the block producer has
+// all of them. An old producer does not know the command, and the request fails.
+void POS_request_template_txs(void *self, crypto::public_key const &producer, crypto::hash const &top_hash, uint8_t round, std::vector<crypto::hash> const &tx_hashes)
+{
+  auto &qnet = QnetState::from(self);
+  auto deliver = [&qnet, top_hash, round](std::vector<std::string> blobs) {
+    qnet.omq.job([&qnet, top_hash, round, blobs = std::move(blobs)]() { POS::handle_template_txs(&qnet, top_hash, round, blobs); },
+                 qnet.core.POS_thread_id());
+  };
+
+  std::string x25519_string, connect_string;
+  qnet.core.get_master_node_list().for_each_master_node_info_and_proof(&producer, &producer + 1,
+      [&](auto const &, auto const &, auto const &proof) {
+        if (!proof.pubkey_x25519 || !proof.proof->qnet_port || !proof.proof->public_ip)
+          return;
+        x25519_string  = get_data_as_string(proof.pubkey_x25519);
+        connect_string = "tcp://" + epee::string_tools::get_ip_string_from_int32(proof.proof->public_ip) + ":" + std::to_string(proof.proof->qnet_port);
+      });
+  if (x25519_string.empty())
+  {
+    MDEBUG("Cannot request template txs: no quorumnet address for block producer " << producer);
+    deliver({});
+    return;
+  }
+
+  qnet.omq.request(x25519_string, POS_CMD_REQUEST_TEMPLATE_TXS,
+      [deliver, producer](bool success, std::vector<std::string> data) {
+        auto blobs = quorumnet::parse_template_txs_reply(success, data);
+        if (!success)
+          MDEBUG("Template tx request to block producer " << producer << " failed: " << (data.empty() ? std::string{"no reason"} : data[0]));
+        deliver(std::move(blobs));
+      },
+      quorumnet::serialize_template_txs_request({top_hash, round, tx_hashes}),
+      send_option::hint{connect_string},
+      send_option::request_timeout{10s});
+}
+
+// The block producer's side: it serves only txs of a template it sent, by hash, from its pool.
+void handle_POS_template_txs(Message &m, QnetState &qnet)
+{
+  std::vector<std::string> blobs;
+  try
+  {
+    if (m.data.size() != 1)
+      throw std::runtime_error("expected one data entry not " + std::to_string(m.data.size()));
+    auto const request = quorumnet::parse_template_txs_request(m.data[0]);
+    blobs = POS::served_templates().serve(request.top_hash, request.round, request.tx_hashes, POS::TEMPLATE_TXS_REPLY_BUDGET,
+        [&qnet](crypto::hash const &hash, std::string &blob) { return qnet.core.get_pool().get_transaction(hash, blob); });
+    MINFO("Serving " << blobs.size() << " of " << request.tx_hashes.size() << " requested template txs to " << to_hex(m.conn.pubkey()));
+  }
+  catch (const std::exception &e)
+  {
+    MWARNING("Rejecting template tx request from " << to_hex(m.conn.pubkey()) << ": " << e.what());
+    blobs.clear();
+  }
+  m.send_reply(quorumnet::serialize_template_txs_reply(blobs));
+}
+
 void handle_POS_random_value_hash(Message &m, QnetState &qnet)
 {
   if (m.data.size() != 1)
@@ -1751,6 +1816,74 @@ void init_core_callbacks() {
     cryptonote::quorumnet_relay_obligation_votes = relay_obligation_votes;
     cryptonote::quorumnet_send_flash = send_flash;
     cryptonote::quorumnet_POS_relay_message_to_quorum = POS_relay_message_to_quorum;
+    cryptonote::quorumnet_POS_request_template_txs = POS_request_template_txs;
+}
+
+std::string serialize_template_txs_request(template_txs_request const &request) {
+    bt_list hashes;
+    for (auto const &hash : request.tx_hashes)
+        hashes.push_back(std::string{tools::view_guts(hash)});
+    bt_dict data;
+    data[POS_TAG_TOP_HASH]    = std::string{tools::view_guts(request.top_hash)};
+    data[POS_TAG_BLOCK_ROUND] = request.round;
+    data[POS_TAG_TX_HASHES]   = std::move(hashes);
+    return bt_serialize(data);
+}
+
+template_txs_request parse_template_txs_request(std::string_view data) {
+    tools::check_bt_depth(data);
+    bt_dict_consumer d{data};
+    template_txs_request result{};
+
+    if (!d.skip_until(POS_TAG_TOP_HASH))
+        throw std::invalid_argument("missing top hash");
+    auto top = d.consume_string_view();
+    if (top.size() != sizeof(crypto::hash))
+        throw std::invalid_argument("invalid top hash");
+    std::memcpy(result.top_hash.data, top.data(), top.size());
+
+    if (!d.skip_until(POS_TAG_BLOCK_ROUND))
+        throw std::invalid_argument("missing round");
+    result.round = d.consume_integer<uint8_t>();
+
+    if (!d.skip_until(POS_TAG_TX_HASHES))
+        throw std::invalid_argument("missing tx hashes");
+    auto hashes = d.consume_list_consumer();
+    while (!hashes.is_finished()) {
+        if (result.tx_hashes.size() == POS::TEMPLATE_TXS_MAX_PER_REQUEST)
+            throw std::invalid_argument("too many tx hashes");
+        auto hash = hashes.consume_string_view();
+        if (hash.size() != sizeof(crypto::hash))
+            throw std::invalid_argument("invalid tx hash");
+        std::memcpy(result.tx_hashes.emplace_back().data, hash.data(), hash.size());
+    }
+    return result;
+}
+
+std::string serialize_template_txs_reply(std::vector<std::string> const &blobs) {
+    bt_list list;
+    for (auto const &blob : blobs)
+        list.push_back(blob);
+    return bt_serialize(list);
+}
+
+std::vector<std::string> parse_template_txs_reply(bool success, std::vector<std::string> const &data) {
+    std::vector<std::string> blobs;
+    if (!success || data.size() != 1)
+        return blobs;
+    try {
+        tools::check_bt_depth(data[0]);
+        bt_list_consumer list{data[0]};
+        while (!list.is_finished()) {
+            if (blobs.size() == POS::TEMPLATE_TXS_MAX_PER_REQUEST)
+                return {};
+            blobs.emplace_back(list.consume_string_view());
+        }
+    } catch (const std::exception &e) {
+        MWARNING("Ignoring malformed template tx reply: " << e.what());
+        return {};
+    }
+    return blobs;
 }
 
 namespace {
@@ -1788,6 +1921,8 @@ void setup_endpoints(cryptonote::core& core, void* obj) {
             .add_command(POS_CMD_RANDOM_VALUE_HASH, [&qnet](Message& m) { handle_POS_random_value_hash(m, qnet); })
             .add_command(POS_CMD_RANDOM_VALUE, [&qnet](Message& m) { handle_POS_random_value(m, qnet); })
             .add_command(POS_CMD_SIGNED_BLOCK, [&qnet](Message& m) { handle_POS_signed_block(m, qnet); })
+            // Receives a validator's request for txs of the block template we sent
+            .add_request_command(POS_CMD_TEMPLATE_TXS, [&qnet](Message& m) { handle_POS_template_txs(m, qnet); })
             ;
     }
 

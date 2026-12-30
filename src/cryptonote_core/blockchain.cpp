@@ -1654,7 +1654,7 @@ bool Blockchain::create_block_template_internal(block& b, const crypto::hash *fr
   uint64_t pool_cookie;
 
   auto lock = tools::unique_locks(m_tx_pool, *this);
-  if (m_btc_valid && !from_block)
+  if (m_btc_valid && !from_block && !info.without_txs)
   {
     // The pool cookie is atomic. The lack of locking is OK, as if it changes
     // just as we compare it, we'll just use a slightly old template, but
@@ -1763,7 +1763,7 @@ bool Blockchain::create_block_template_internal(block& b, const crypto::hash *fr
       size_t txs_weight;
       uint64_t fee;
       uint64_t registration_governance_fee = 0;
-      if (!m_tx_pool.fill_block_template(b, median_weight, already_generated_coins, txs_weight, fee, expected_reward, b.major_version, height, registration_governance_fee, exclude_token_registrations))
+      if (!m_tx_pool.fill_block_template(b, median_weight, already_generated_coins, txs_weight, fee, expected_reward, b.major_version, height, registration_governance_fee, exclude_token_registrations, info.without_txs))
       {
         return false;
       }
@@ -1872,7 +1872,7 @@ bool Blockchain::create_block_template_internal(block& b, const crypto::hash *fr
         }
         CHECK_AND_ASSERT_MES(cumulative_weight == txs_weight + get_transaction_weight(b.miner_tx), false, "unexpected case: cumulative_weight=" << cumulative_weight << " is not equal txs_cumulative_weight=" << txs_weight << " + get_transaction_weight(b.miner_tx)=" << get_transaction_weight(b.miner_tx));
 
-        if (!from_block)
+        if (!from_block && !info.without_txs)
           cache_block_template(b, info.miner_address, ex_nonce, diffic, height, expected_reward, pool_cookie);
         built = true;
         return true;
@@ -1907,6 +1907,10 @@ bool Blockchain::create_next_POS_block_template(block& b, const master_nodes::pa
   uint64_t expected_reward = 0;
   block_template_info info = {};
   info.master_node_payout = block_producer;
+  // Earlier rounds of this height have failed: build a block that needs nothing from anyone's pool.
+  info.without_txs        = round >= master_nodes::POS_EMPTY_TEMPLATE_ROUND;
+  if (info.without_txs)
+    MINFO("POS round " << +round << ": building the block template without pool transactions");
   uint64_t diffic          = 0;
   blobdata nonce           = {};
 

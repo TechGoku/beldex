@@ -176,6 +176,15 @@ struct round_context
     {
       cryptonote::block block; // The block template with the best validator bitset and POS round applied to it.
       POS_wait_stage stage;
+
+      // The template's txs that our pool lacks, fetched from the block producer: without them we
+      // could not build the signed block.
+      struct
+      {
+        std::unordered_set<crypto::hash> missing; // asked for, not yet received
+        cryptonote::pool_supplement txs;          // received and checked; kept out of the pool
+        bool pending;                             // a request is waiting for its reply
+      } fetch;
     } wait_for_block_template;
 
     struct
@@ -477,6 +486,137 @@ bool enforce_validator_participation_and_timeouts(round_context const &context,
 }
 
 } // anonymous namespace
+
+void POS::template_tx_server::record(crypto::hash const &top_hash, uint8_t round, std::vector<crypto::hash> const &tx_hashes)
+{
+  std::lock_guard lock{m_mutex};
+  entry &e    = m_entries[m_next++ % m_entries.size()];
+  e.used      = true;
+  e.top_hash  = top_hash;
+  e.round     = round;
+  e.tx_hashes = {tx_hashes.begin(), tx_hashes.end()};
+}
+
+std::vector<std::string> POS::template_tx_server::serve(crypto::hash const &top_hash, uint8_t round, std::vector<crypto::hash> const &wanted,
+                                                         size_t byte_budget, std::function<bool(crypto::hash const &, std::string &)> const &lookup) const
+{
+  std::unordered_set<crypto::hash> served;
+  {
+    std::lock_guard lock{m_mutex};
+    for (entry const &e : m_entries)
+      if (e.used && e.top_hash == top_hash && e.round == round)
+      {
+        served = e.tx_hashes;
+        break;
+      }
+  }
+
+  std::vector<std::string> result;
+  size_t total = 0;
+  for (crypto::hash const &hash : wanted)
+  {
+    if (served.erase(hash) == 0) // not in the template, or already served in this reply
+      continue;
+    std::string blob;
+    if (!lookup(hash, blob) || total + blob.size() > byte_budget)
+      continue;
+    total += blob.size();
+    result.push_back(std::move(blob));
+  }
+  return result;
+}
+
+static_assert(POS::TEMPLATE_TXS_REPLY_BUDGET >= cryptonote::MAX_TX_SIZE + 1024, "a reply must fit any single tx");
+
+POS::template_tx_server &POS::served_templates()
+{
+  static template_tx_server server;
+  return server;
+}
+
+size_t POS::accept_template_txs(std::unordered_set<crypto::hash> &wanted, std::vector<std::string> const &blobs, cryptonote::pool_supplement &txs)
+{
+  size_t taken = 0;
+  for (std::string const &blob : blobs)
+  {
+    if (blob.size() > cryptonote::MAX_TX_SIZE)
+      continue;
+    cryptonote::transaction tx;
+    crypto::hash hash;
+    try
+    {
+      if (!cryptonote::parse_and_validate_tx_from_blob(blob, tx, hash))
+        continue;
+    }
+    catch (const std::exception &)
+    {
+      continue;
+    }
+    auto it = wanted.find(hash);
+    if (it == wanted.end()) // not asked for, or already taken
+      continue;
+    if (!txs.add_tx(hash, std::move(tx), blob))
+      continue;
+    wanted.erase(it);
+    ++taken;
+  }
+  return taken;
+}
+
+namespace
+{
+// Asks the block producer for (up to TEMPLATE_TXS_MAX_PER_REQUEST of) the template txs we lack.
+void request_template_txs(round_context &context, void *quorumnet_state)
+{
+  auto const &missing = context.transient.wait_for_block_template.fetch.missing;
+  if (missing.empty() || !quorumnet_state)
+    return;
+
+  std::vector<crypto::hash> wanted;
+  wanted.reserve(std::min(missing.size(), POS::TEMPLATE_TXS_MAX_PER_REQUEST));
+  for (crypto::hash const &hash : missing)
+  {
+    if (wanted.size() == POS::TEMPLATE_TXS_MAX_PER_REQUEST)
+      break;
+    wanted.push_back(hash);
+  }
+
+  MDEBUG(log_prefix(context) << "Requesting " << wanted.size() << " of " << missing.size() << " missing template txs from the block producer");
+  context.transient.wait_for_block_template.fetch.pending = true;
+  cryptonote::quorumnet_POS_request_template_txs(quorumnet_state, context.prepare_for_round.quorum.workers[0],
+                                                 context.wait_for_next_block.top_hash, context.prepare_for_round.round, wanted);
+}
+} // namespace
+
+void POS::handle_template_txs(void *quorumnet_state, crypto::hash const &top_hash, uint8_t round, std::vector<std::string> const &blobs)
+{
+  // Only while this round's template is ours to complete: a validator past the template stage of
+  // the same round, on the same chain tip.
+  if (context.prepare_for_round.participant != mn_type::validator || context.state <= round_state::wait_for_block_template ||
+      context.wait_for_next_block.top_hash != top_hash || context.prepare_for_round.round != round)
+  {
+    MDEBUG(log_prefix(context) << "Ignoring template txs for round " << +round << ": no longer waiting for them");
+    return;
+  }
+
+  auto &fetch       = context.transient.wait_for_block_template.fetch;
+  fetch.pending     = false;
+  size_t const took = accept_template_txs(fetch.missing, blobs, fetch.txs);
+  if (fetch.missing.empty())
+  {
+    MINFO(log_prefix(context) << "Received the " << fetch.txs.size() << " template txs our pool lacked from the block producer");
+    return;
+  }
+
+  if (took)
+  {
+    request_template_txs(context, quorumnet_state); // the rest did not fit in this reply
+    return;
+  }
+
+  MWARNING(log_prefix(context) << "The block producer did not send " << fetch.missing.size()
+                               << " template txs that our pool lacks; this node cannot build the signed block of this round");
+}
 
 void POS::handle_message(void *quorumnet_state, POS::message const &msg)
 {
@@ -1465,6 +1605,9 @@ round_state send_block_template(round_context &context, void *quorumnet_state, m
     }
   }
 
+  // Validators that lack some of the template's txs ask us for them.
+  POS::served_templates().record(context.wait_for_next_block.top_hash, context.prepare_for_round.round, block.tx_hashes);
+
   // Message
   POS::message msg      = msg_init_from_context(context);
   msg.type                = POS::message_type::block_template;
@@ -1477,7 +1620,7 @@ round_state send_block_template(round_context &context, void *quorumnet_state, m
   return goto_preparing_for_next_round(context);
 }
 
-round_state wait_for_block_template(round_context &context, master_nodes::master_node_list &node_list, void *quorumnet_state, master_nodes::master_node_keys const &key, cryptonote::Blockchain &blockchain)
+round_state wait_for_block_template(round_context &context, master_nodes::master_node_list &node_list, void *quorumnet_state, master_nodes::master_node_keys const &key, cryptonote::core &core)
 {
   handle_messages_received_early_for(context.transient.wait_for_block_template.stage, quorumnet_state);
   POS_wait_stage const &stage = context.transient.wait_for_block_template.stage;
@@ -1491,6 +1634,19 @@ round_state wait_for_block_template(round_context &context, master_nodes::master
     {
       cryptonote::block const &block = context.transient.wait_for_block_template.block;
       MINFO(log_prefix(context) << "Valid block received: " << cryptonote::obj_to_json_str(context.transient.wait_for_block_template.block));
+
+      // Every validator builds the signed block from its own pool. Fetch what ours lacks from the
+      // block producer, which has all of it.
+      auto &fetch = context.transient.wait_for_block_template.fetch;
+      for (crypto::hash const &tx_hash : block.tx_hashes)
+        if (!core.get_pool().have_tx(tx_hash))
+          fetch.missing.insert(tx_hash);
+      if (!fetch.missing.empty())
+      {
+        MINFO(log_prefix(context) << "Block template references " << fetch.missing.size() << " of " << block.tx_hashes.size()
+                                  << " txs that are not in our pool, requesting them from the block producer");
+        request_template_txs(context, quorumnet_state);
+      }
 
       // Generate my random value and its hash
       crypto::generate_random_bytes_thread_safe(sizeof(context.transient.random_value.send.data), context.transient.random_value.send.data.data);
@@ -1652,8 +1808,12 @@ round_state send_and_wait_for_signed_blocks(round_context &context, master_nodes
   auto const &quorum   = context.transient.signed_block.wait.data;
   bool const timed_out = POS::clock::now() >= stage.end_time;
   bool const all_received   = stage.bitset == context.transient.wait_for_handshake_bitsets.best_bitset;
+  // The signatures can all be in before the block producer's reply: without the txs we asked for
+  // we could not build the block, so wait for them (or for the end of the stage).
+  auto const &fetch       = context.transient.wait_for_block_template.fetch;
+  bool const awaiting_txs = fetch.pending && !fetch.missing.empty();
 
-  if (timed_out || all_received)
+  if (timed_out || (all_received && !awaiting_txs))
   {
     if (!enforce_validator_participation_and_timeouts(context, stage, node_list, timed_out, all_received))
       return goto_preparing_for_next_round(context);
@@ -1692,7 +1852,7 @@ round_state send_and_wait_for_signed_blocks(round_context &context, master_nodes
     // Propagate Final Block
     MDEBUG(log_prefix(context) << "Final signed block constructed\n" << cryptonote::obj_to_json_str(final_block));
     cryptonote::block_verification_context bvc = {};
-    if (!core.handle_block_found(final_block, bvc))
+    if (!core.handle_block_found(final_block, bvc, context.transient.wait_for_block_template.fetch.txs))
       return goto_preparing_for_next_round(context);
 
     return goto_wait_for_next_block_and_clear_round_data(context);
@@ -1761,7 +1921,7 @@ void POS::main(void *quorumnet_state, cryptonote::core &core)
         break;
 
       case round_state::wait_for_block_template:
-        context.state = wait_for_block_template(context, node_list, quorumnet_state, key, blockchain);
+        context.state = wait_for_block_template(context, node_list, quorumnet_state, key, core);
         break;
 
       case round_state::send_block_template:

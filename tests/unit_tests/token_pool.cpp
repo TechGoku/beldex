@@ -885,3 +885,145 @@ TEST_F(LegacyRctWindow, StrandedTxsAreRemovedAtStartup)
   EXPECT_FALSE(pool.have_tx(stranded));
   EXPECT_TRUE(pool.have_tx(current));
 }
+
+// BELDEXAC-1680: the pool lookup reported a tx it does not hold as found, with an empty blob. A POS
+// validator then built the signed block with that empty blob, the fluffy-block handler never asked
+// for the missing tx, and a peer asking for txs got empty blobs back.
+TEST_F(TokenPool, PoolLookupReportsAnUnknownTxAsMissing)
+{
+  const auto id = insert(tx(0, 1, 1), 1);
+  const blobdata pooled_blob = tx_to_blob(tx(0, 1, 1));
+  const auto unknown = crypto::rand<crypto::hash>();
+
+  blobdata blob = "untouched";
+  EXPECT_FALSE(pool.get_transaction(unknown, blob));
+  EXPECT_EQ(blob, "untouched");
+  ASSERT_TRUE(pool.get_transaction(id, blob));
+  EXPECT_EQ(blob, pooled_blob);
+
+  std::vector<blobdata> found;
+  EXPECT_EQ(pool.find_transactions({id, unknown}, found), 1);
+  EXPECT_EQ(found, std::vector<blobdata>{pooled_blob});
+
+  // a peer asking for both gets the pooled tx only
+  NOTIFY_REQUEST_GET_TXS::request request{};
+  request.txs = {unknown, id};
+  NOTIFY_NEW_TRANSACTIONS::request reply{};
+  ASSERT_TRUE(chain.handle_get_txs(request, reply));
+  EXPECT_EQ(reply.txs, std::vector<blobdata>{pooled_blob});
+}
+
+// BELDEXAC-1680: from POS_EMPTY_TEMPLATE_ROUND a block producer builds an empty block, which needs
+// nothing from any pool, whatever its own pool holds.
+TEST_F(TokenPool, TemplateWithoutTxsIsAnEmptyBlock)
+{
+  constexpr uint64_t F = 30 * beldex::COIN, BURN = 2 * beldex::COIN;
+  const auto id = insert(burning_tx(1, F + BURN, BURN), 1, /*verified=*/true, /*kept_by_block=*/false);
+  auto fill = [&](bool without_txs, block& result) {
+    size_t weight = 1;
+    uint64_t fee = 1, reward = 1, governance = 1;
+    EXPECT_TRUE(pool.fill_block_template(result, 300000, beldex::COIN, weight, fee, reward,
+        feature::PRIVACY_TOKENS, 100, governance, false, without_txs));
+    return std::make_tuple(weight, fee, reward, governance);
+  };
+
+  block full{};
+  const auto [full_weight, full_fee, full_reward, full_governance] = fill(false, full);
+  EXPECT_EQ(full.tx_hashes, std::vector<crypto::hash>{id});
+  EXPECT_EQ(full_reward, F);
+
+  block empty{};
+  const auto [weight, fee, reward, governance] = fill(true, empty);
+  EXPECT_TRUE(empty.tx_hashes.empty());
+  EXPECT_EQ(weight, 0u);
+  EXPECT_EQ(fee, 0u);
+  EXPECT_EQ(governance, 0u);
+  EXPECT_EQ(pool.get_transactions_count(), 1u) << "the tx stays in the pool for a later block";
+
+  // the same as the template of an empty pool
+  clear();
+  block none{};
+  const auto [none_weight, none_fee, none_reward, none_governance] = fill(false, none);
+  EXPECT_TRUE(none.tx_hashes.empty());
+  EXPECT_EQ(reward, none_reward);
+}
+
+namespace {
+// The same pool, on a chain whose next block is an HF21 (POS-era) block.
+class PosTemplatePool : public TokenPool
+{
+protected:
+  void SetUp() override
+  {
+    saved_forks = fakechain_hardforks;
+    db = new BlockchainLMDB;
+    db->open(path, FAKECHAIN);
+    // Genesis and one more v1 block, stored directly: height 1 would get the premine reward.
+    block genesis{};
+    generate_genesis_block(genesis, FAKECHAIN);
+    block second{};
+    second.major_version = hf::hf1;
+    second.prev_id = get_block_hash(genesis);
+    second.timestamp = genesis.timestamp + 30;
+    second.miner_tx.version = txversion::v1;
+    second.miner_tx.vin.emplace_back(txin_gen{1});
+    {
+      db_wtxn_guard guard(db);
+      db->add_block({genesis, block_to_blob(genesis)}, 1, 1, 1, 1, {});
+      db->add_block({second, block_to_blob(second)}, 1, 1, 2, 1000 * beldex::COIN, {});
+      guard.stop();
+    }
+    // the next block, at height 2, is HF21
+    const test_options options{{{hf::hf1, 0, 0, 0}, {hf::hf21_bulletproof_plus, 0, 2, 0}}, 0};
+    ASSERT_TRUE(chain.init(db, nullptr, FAKECHAIN, true, &options));
+    ASSERT_TRUE(pool.init(0));
+  }
+};
+} // namespace
+
+// BELDEXAC-1680: the block producer's POS template carries the pool's txs in rounds 0 to
+// POS_EMPTY_TEMPLATE_ROUND - 1 and none from that round on; its coinbase is then the empty block's.
+// The rounds are visited in an order that would show a template served from the cache for the
+// wrong round.
+TEST_F(PosTemplatePool, PosTemplateLeavesOutPoolTxsFromTheEmptyTemplateRound)
+{
+  constexpr uint64_t F = 30 * beldex::COIN, BURN = 2 * beldex::COIN;
+  const auto id = insert(burning_tx(1, F + BURN, BURN), 1, /*verified=*/true, /*kept_by_block=*/false);
+  account_base producer_wallet;
+  producer_wallet.generate();
+  master_nodes::payout producer{};
+  producer.key = producer_wallet.get_keys().m_account_address.m_spend_public_key;
+  producer.payouts = {{producer_wallet.get_keys().m_account_address, old::STAKING_PORTIONS}};
+
+  auto coinbase_total = [](const block& b) {
+    uint64_t total = 0;
+    for (const auto& out : b.miner_tx.vout)
+      total += out.amount;
+    return total;
+  };
+  constexpr uint8_t E = master_nodes::POS_EMPTY_TEMPLATE_ROUND;
+  std::optional<uint64_t> full_coinbase, empty_coinbase;
+  for (uint8_t round : {uint8_t{0}, E, uint8_t{0}, uint8_t{E - 1}, uint8_t{E + 1}, E, uint8_t{255}})
+  {
+    SCOPED_TRACE(+round);
+    block b{};
+    uint64_t height = 0;
+    ASSERT_TRUE(chain.create_next_POS_block_template(b, producer, round, master_nodes::POS_validator_bit_mask(), height));
+    EXPECT_EQ(height, 2u);
+    EXPECT_EQ(b.major_version, hf::hf21_bulletproof_plus);
+    EXPECT_EQ(b.POS.round, round);
+    if (round < E)
+    {
+      EXPECT_EQ(b.tx_hashes, std::vector<crypto::hash>{id});
+      full_coinbase = coinbase_total(b);
+    }
+    else
+    {
+      EXPECT_TRUE(b.tx_hashes.empty());
+      empty_coinbase = coinbase_total(b);
+    }
+  }
+  ASSERT_TRUE(full_coinbase && empty_coinbase);
+  EXPECT_EQ(*full_coinbase - *empty_coinbase, F + BURN) << "the empty block pays the same, less the tx's fee";
+  EXPECT_EQ(pool.get_transactions_count(), 1u);
+}

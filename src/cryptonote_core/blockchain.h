@@ -1078,6 +1078,7 @@ namespace cryptonote
       bool                   is_miner;
       account_public_address miner_address;
       master_nodes::payout  master_node_payout;
+      bool                   without_txs = false; // an empty block: no pool tx, and the template cache is neither read nor written
     };
 
     bool create_block_template_internal(block& b, const crypto::hash *from_block, block_template_info const &info, difficulty_type& di, uint64_t& height, uint64_t& expected_reward, const blobdata& ex_nonce);

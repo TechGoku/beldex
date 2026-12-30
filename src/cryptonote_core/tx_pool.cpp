@@ -1666,7 +1666,10 @@ namespace cryptonote
       try
       {
         cryptonote::blobdata txblob;
-        m_blockchain.get_txpool_tx_blob(id, txblob);
+        // A hash the pool does not hold is left out. Appending the empty blob made every caller
+        // treat a missing tx as found.
+        if (!m_blockchain.get_txpool_tx_blob(id, txblob))
+          continue;
         txblobs.push_back(std::move(txblob));
         ++added;
       }
@@ -2224,7 +2227,7 @@ end:
   }
   //---------------------------------------------------------------------------------
   //TODO: investigate whether boolean return is appropriate
-  bool tx_memory_pool::fill_block_template(block &bl, size_t median_weight, uint64_t already_generated_coins, size_t &total_weight, uint64_t &raw_fee, uint64_t &expected_reward, hf version, uint64_t height, uint64_t &registration_governance_fee, bool exclude_token_registrations)
+  bool tx_memory_pool::fill_block_template(block &bl, size_t median_weight, uint64_t already_generated_coins, size_t &total_weight, uint64_t &raw_fee, uint64_t &expected_reward, hf version, uint64_t height, uint64_t &registration_governance_fee, bool exclude_token_registrations, bool without_txs)
   {
     auto locks = tools::unique_locks(m_transactions_lock, m_blockchain);
 
@@ -2245,6 +2248,13 @@ end:
       }
 
       best_reward = version >= hf::hf17_POS ? 0 /*Empty block, starts with 0 fee*/ : reward_parts.base_miner;
+    }
+
+    if (without_txs)
+    {
+      expected_reward = best_reward;
+      LOG_PRINT_L2("Block template filled without txes (empty block), reward " << print_money(best_reward));
+      return true;
     }
 
     size_t const max_total_weight = 2 * median_weight - COINBASE_BLOB_RESERVED_SIZE;

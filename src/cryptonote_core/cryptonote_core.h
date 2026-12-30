@@ -103,6 +103,10 @@ namespace cryptonote
   // Relay a POS message to members specified in the quorum excluding the originating message owner.
   using quorumnet_POS_relay_message_to_quorum_proc = void (void *, POS::message const &msg, master_nodes::quorum const &quorum, bool block_producer);
 
+  // Asks the block producer of a POS round for txs of its block template, by hash. The reply is
+  // handed to POS::handle_template_txs on the POS thread.
+  using quorumnet_POS_request_template_txs_proc = void (void *, crypto::public_key const &producer, crypto::hash const &top_hash, uint8_t round, std::vector<crypto::hash> const &tx_hashes);
+
   // Function pointer that we invoke when the mempool has changed; this gets set during
   // rpc/http_server.cpp's init_options().
   extern void (*long_poll_trigger)(tx_memory_pool& pool);
@@ -114,6 +118,7 @@ namespace cryptonote
   extern quorumnet_send_flash_proc *quorumnet_send_flash;
 
   extern quorumnet_POS_relay_message_to_quorum_proc *quorumnet_POS_relay_message_to_quorum;
+  extern quorumnet_POS_request_template_txs_proc *quorumnet_POS_request_template_txs;
 
   /// Reads the reply to a quorum.timestamp probe (see core::check_master_node_time). The reply comes
   /// from another master node, which may be hostile: returns its clock only when the request
@@ -412,6 +417,15 @@ namespace cryptonote
       * @return true if the block was added to the main chain, otherwise false
       */
      virtual bool handle_block_found(block& b, block_verification_context &bvc);
+
+     /**
+      * @brief as handle_block_found(b, bvc), for a block whose txs need not all be in our pool
+      *
+      * @param extra_block_txs txs delivered for this block (for a POS block, fetched from its
+      * block producer). A tx is taken from the pool first and from here second; they stay out of
+      * the pool unless the block is accepted.
+      */
+     bool handle_block_found(block& b, block_verification_context &bvc, pool_supplement &extra_block_txs);
 
      /**
       * @copydoc Blockchain::create_block_template

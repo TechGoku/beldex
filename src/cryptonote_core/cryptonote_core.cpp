@@ -255,6 +255,7 @@ namespace cryptonote
   quorumnet_relay_obligation_votes_proc *quorumnet_relay_obligation_votes = [](void*, const std::vector<master_nodes::quorum_vote_t>&) { need_core_init("quorumnet_relay_obligation_votes"sv); };
   quorumnet_send_flash_proc *quorumnet_send_flash = [](core&, const std::string&) -> std::future<std::pair<flash_result, std::string>> { need_core_init("quorumnet_send_flash"sv); };
   quorumnet_POS_relay_message_to_quorum_proc *quorumnet_POS_relay_message_to_quorum = [](void *, POS::message const &, master_nodes::quorum const &, bool) -> void { need_core_init("quorumnet_POS_relay_message_to_quorum"sv); };
+  quorumnet_POS_request_template_txs_proc *quorumnet_POS_request_template_txs = [](void *, crypto::public_key const &, crypto::hash const &, uint8_t, std::vector<crypto::hash> const &) -> void { need_core_init("quorumnet_POS_request_template_txs"sv); };
 
   //-----------------------------------------------------------------------------------------------
   core::core()
@@ -2268,20 +2269,33 @@ namespace cryptonote
     m_miner.resume();
   }
   //-----------------------------------------------------------------------------------------------
-  block_complete_entry get_block_complete_entry(block& b, tx_memory_pool &pool)
+  // The block with its txs' blobs: each tx from the pool, else from the txs delivered for the block.
+  block_complete_entry get_block_complete_entry(block& b, tx_memory_pool &pool, pool_supplement &extra_block_txs)
   {
     block_complete_entry bce = {};
     bce.block                = cryptonote::block_to_blob(b);
     for (const auto &tx_hash: b.tx_hashes)
     {
       cryptonote::blobdata txblob;
-      CHECK_AND_ASSERT_THROW_MES(pool.get_transaction(tx_hash, txblob), "Transaction not found in pool");
-      bce.txs.push_back(txblob);
+      if (!pool.get_transaction(tx_hash, txblob))
+      {
+        auto extra_it = extra_block_txs.find(tx_hash);
+        if (extra_it == extra_block_txs.end())
+          throw std::runtime_error("transaction " + tools::type_to_hex(tx_hash) + " is not in our pool");
+        txblob = extra_it->second.second;
+      }
+      bce.txs.push_back(std::move(txblob));
     }
     return bce;
   }
   //-----------------------------------------------------------------------------------------------
   bool core::handle_block_found(block& b, block_verification_context &bvc)
+  {
+    pool_supplement no_extra_txs; // a mined block's txs are in the pool
+    return handle_block_found(b, bvc, no_extra_txs);
+  }
+  //-----------------------------------------------------------------------------------------------
+  bool core::handle_block_found(block& b, block_verification_context &bvc, pool_supplement &extra_block_txs)
   {
     bvc = {};
     std::vector<block_complete_entry> blocks;
@@ -2290,10 +2304,11 @@ namespace cryptonote
       BELDEX_DEFER { m_miner.resume(); };
       try
       {
-        blocks.push_back(get_block_complete_entry(b, m_mempool));
+        blocks.push_back(get_block_complete_entry(b, m_mempool, extra_block_txs));
       }
       catch (const std::exception &e)
       {
+        MERROR("Block found, but " << e.what() << ": cannot add or relay block " << get_block_hash(b));
         return false;
       }
       std::vector<block> pblocks;
@@ -2302,8 +2317,7 @@ namespace cryptonote
         MERROR("Block found, but failed to prepare to add");
         return false;
       }
-      pool_supplement no_extra_txs; // a mined block's txs are in the pool
-      add_new_block(b, bvc, nullptr /*checkpoint*/, no_extra_txs);
+      add_new_block(b, bvc, nullptr /*checkpoint*/, extra_block_txs);
       cleanup_handle_incoming_blocks(true);
       m_miner.on_block_chain_update();
     }

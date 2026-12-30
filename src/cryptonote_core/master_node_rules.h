@@ -63,6 +63,12 @@ namespace master_nodes {
 
   constexpr uint64_t POS_MAX_ROUNDS_BEFORE_NETWORK_STALLED = 255; // Disable POS and re-allow PoW
 
+  // From this round on, a block producer builds its template without pool txs. A round fails when
+  // no validator can build the signed block, for example because none of them has one of the
+  // template's txs; an empty block needs nothing from any pool. Not a consensus rule: validators
+  // never check what a template carries, and an empty block is valid at any round.
+  constexpr uint8_t POS_EMPTY_TEMPLATE_ROUND = 3;
+
   // Master node decommissioning: as master nodes stay up they earn "credits" (measured in blocks)
   // towards a future outage.  A new master node starts out with INITIAL_CREDIT, and then builds up
   // CREDIT_PER_DAY for each day the master node remains active up to a maximum of

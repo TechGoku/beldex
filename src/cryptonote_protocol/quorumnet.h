@@ -30,7 +30,12 @@
 
 // This file (plus .cpp) contains the glue layer between cryptonote_core and oxen-mq.
 
+#include <cstdint>
+#include <string>
+#include <string_view>
 #include <vector>
+
+#include "crypto/hash.h"
 
 namespace master_nodes {
     struct quorum_vote_t;
@@ -41,6 +46,21 @@ namespace quorumnet {
 /// Sets the cryptonote::quorumnet_* function pointers (allowing core to avoid linking to
 /// cryptonote_protocol).
 void init_core_callbacks();
+
+/// POS.template_txs: a validator asks the block producer of a round for txs of its block template.
+struct template_txs_request
+{
+    crypto::hash top_hash; // the chain tip the template builds on
+    uint8_t round;         // the POS round of the template
+    std::vector<crypto::hash> tx_hashes;
+};
+std::string serialize_template_txs_request(template_txs_request const &request);
+/// Throws std::exception on a malformed request, or one asking for more than
+/// POS::TEMPLATE_TXS_MAX_PER_REQUEST txs.
+template_txs_request parse_template_txs_request(std::string_view data);
+std::string serialize_template_txs_reply(std::vector<std::string> const &blobs);
+/// The tx blobs of a reply; empty if the request failed or the reply is malformed. Never throws.
+std::vector<std::string> parse_template_txs_reply(bool success, std::vector<std::string> const &data);
 
 /// Everything else is in a hidden namespace with internal linkage.
 
