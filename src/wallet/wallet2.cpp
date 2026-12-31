@@ -2032,6 +2032,164 @@ std::string wallet2::describe_output_lock(const wallet::tx_construction_data& cd
   return text + tr(" returning to YOUR wallet.");
 }
 //----------------------------------------------------------------------------------------------------
+namespace {
+  // adds `amount` to `sum`; false, leaving `sum` alone, if that would overflow
+  bool checked_add(uint64_t& sum, uint64_t amount)
+  {
+    if (amount > std::numeric_limits<uint64_t>::max() - sum)
+      return false;
+    sum += amount;
+    return true;
+  }
+}
+//----------------------------------------------------------------------------------------------------
+uint64_t wallet2::native_fee(const wallet::tx_construction_data& cd)
+{
+  uint64_t in = 0, out = 0;
+  for (const auto& s : cd.sources)
+    if (!s.is_zyphora())
+      in += s.amount;
+  for (const auto& d : cd.splitted_dsts)
+    if (!d.is_zyphora())
+      out += d.amount;
+  return in - out;
+}
+//----------------------------------------------------------------------------------------------------
+bool wallet2::summarize_loaded_txs(size_t count, const std::function<const wallet::tx_construction_data&(size_t)>& get_tx,
+    loaded_txs_summary& summary, std::string& error) const
+{
+  summary = {};
+  const auto overflow = [&error]() {
+    error = tr("Refusing to sign: the amounts in the transactions overflow");
+    return false;
+  };
+
+  // Takes `amount` of `token` off what the transactions pay to `addr` and books
+  // it as change. The address must be this wallet's, the same one for all the
+  // change in the file, and must really be paid at least that much.
+  const auto take_change = [&](const cryptonote::account_public_address& addr, const crypto::token_id& token, uint64_t amount) {
+    const auto index = get_subaddress_index(addr);
+    if (!index)
+    {
+      error = token == crypto::null_tid
+          ? tr("Refusing to sign: the claimed change address does not belong to this wallet (a compromised "
+               "watch-only wallet may be trying to disguise a payment to a third party as your change)")
+          : tr("Refusing to sign: the token change address does not belong to this wallet");
+      return false;
+    }
+    if (summary.change_address && *summary.change_address != addr)
+    {
+      error = tr("Change goes to more than one address");
+      return false;
+    }
+    auto dest = summary.destinations.find(addr);
+    uint64_t* paid = nullptr;
+    if (dest != summary.destinations.end())
+      if (auto it = dest->second.amounts.find(token); it != dest->second.amounts.end())
+        paid = &it->second;
+    if (!paid || *paid < amount)
+    {
+      if (token != crypto::null_tid)
+        error = tr("Refusing to sign: the transaction does not pay this wallet back the token change it should (") +
+            std::to_string(amount) + tr(" atomic units of token ") + tools::type_to_hex(token) + ")";
+      else if (dest == summary.destinations.end())
+        error = tr("Claimed change does not go to a paid address");
+      else
+        error = tr("Claimed change is larger than payment to the change address");
+      return false;
+    }
+    if (!checked_add(summary.change[token], amount))
+      return overflow();
+    summary.change_address = addr;
+    summary.change_is_subaddress = !index->is_zero();
+    *paid -= amount;
+    if (*paid == 0)
+      dest->second.amounts.erase(token);
+    if (dest->second.amounts.empty())
+      summary.destinations.erase(dest);
+    return true;
+  };
+
+  uint64_t native_out = 0;
+  for (size_t n = 0; n < count; ++n)
+  {
+    const wallet::tx_construction_data& cd = get_tx(n);
+
+    // what this transaction spends; tokens must balance within it
+    std::map<crypto::token_id, uint64_t> tx_inputs;
+    for (const auto& src : cd.sources)
+    {
+      if (!checked_add(summary.inputs[src.token_id], src.amount) || !checked_add(tx_inputs[src.token_id], src.amount))
+        return overflow();
+      summary.min_ring_size = std::min(summary.min_ring_size, src.outputs.size());
+    }
+
+    for (const auto& entry : cd.splitted_dsts)
+    {
+      auto [dest, inserted] = summary.destinations.try_emplace(entry.addr);
+      if (inserted)
+      {
+        dest->second.entry = entry;
+        dest->second.tx_index = n;
+      }
+      if (entry.amount > 0 && !checked_add(dest->second.amounts[entry.token_id], entry.amount))
+        return overflow();
+      if (!entry.is_zyphora() && !checked_add(native_out, entry.amount))
+        return overflow();
+    }
+
+    if (cd.change_dts.amount > 0 && !take_change(cd.change_dts.addr, cd.change_dts.token_id, cd.change_dts.amount))
+      return false;
+
+    // Token change. The wallet sends it to the account's main address whatever
+    // the BDX change is (with no BDX change, change_dts carries a dummy
+    // address), and it is what the transaction spends of a token minus what it
+    // sends and burns of it. The burn is read from the extra that gets signed.
+    token_operation_details token_op;
+    std::string token_op_error;
+    if (!get_token_operation_details(cd, token_op, token_op_error))
+    {
+      error = tr("Refusing to sign: ") + token_op_error;
+      return false;
+    }
+    std::map<crypto::token_id, uint64_t> required;
+    for (const auto& d : cd.dests)
+      if (d.is_zyphora() && !checked_add(required[d.token_id], d.amount))
+        return overflow();
+    std::set<crypto::token_id> spent;
+    for (const auto& [token, amount] : tx_inputs)
+      if (token != crypto::null_tid)
+        spent.insert(token);
+    if (token_op.present && token_op.type == cryptonote::token_descriptor_operation_type::burn_token)
+    {
+      if (!checked_add(required[token_op.token_id], token_op.amount))
+        return overflow();
+      spent.insert(token_op.token_id);
+    }
+    for (const auto& token : spent)
+    {
+      const uint64_t in = tx_inputs[token], need = required[token];
+      if (need > in)
+      {
+        error = tr("Refusing to sign: transaction ") + std::to_string(n + 1) + tr(" sends and burns more of token ") +
+            tools::type_to_hex(token) + tr(" than it spends");
+        return false;
+      }
+      if (in > need && !take_change(get_subaddress({cd.subaddr_account, 0}), token, in - need))
+        return false;
+    }
+  }
+
+  const uint64_t native_in = summary.inputs.count(crypto::null_tid) ? summary.inputs[crypto::null_tid] : 0;
+  if (native_out > native_in)
+  {
+    error = tr("Refusing to sign: the transactions pay out more BDX than they spend");
+    return false;
+  }
+  summary.fee = native_in - native_out;
+  return true;
+}
+//----------------------------------------------------------------------------------------------------
 std::vector<std::string> wallet2::describe_token_operation(const token_operation_details& details) const
 {
   using op_type = cryptonote::token_descriptor_operation_type;
@@ -9091,9 +9249,7 @@ bool wallet2::sign_tx(unsigned_tx_set &exported_txs, std::vector<wallet2::pendin
     THROW_WALLET_EXCEPTION_IF(!all_known_txin_type, error::unexpected_txin_type, ptx.tx);
 
     ptx.key_images = key_images.str();
-    ptx.fee = 0;
-    for (const auto &i: sd.sources) ptx.fee += i.amount;
-    for (const auto &i: sd.splitted_dsts) ptx.fee -= i.amount;
+    ptx.fee = native_fee(sd);
     ptx.dust = 0;
     ptx.dust_added_to_fee = false;
     ptx.change_dts = sd.change_dts;

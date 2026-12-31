@@ -11,6 +11,11 @@
 // change_dts does not really return to this wallet, because the ownership
 // identity comparison alone cannot see a third-party output labelled as
 // change (it is neither claimed as ours nor decodes to us).
+//
+// Cold-signing amounts: wallet2::summarize_loaded_txs works out what the
+// signing prompt shows (spent, sent, change, fee) for a file of transactions.
+// Token change is what a transaction spends of a token minus what it sends
+// and burns of it, taken off only where the transaction really pays it back.
 
 #include "gtest/gtest.h"
 
@@ -300,4 +305,306 @@ TEST_F(TokenColdSign, ZeroChangeToDummyAddressIsNotRefused)
   cd.change_dts = cd.splitted_dsts.back();
   const std::string err = sign_error(w, cd);
   EXPECT_EQ(err.find("claimed change"), std::string::npos) << err;
+}
+
+namespace
+{
+  constexpr uint64_t MAX_AMOUNT = std::numeric_limits<uint64_t>::max();
+
+  cryptonote::tx_source_entry source_of(uint64_t amount, const crypto::token_id& token = crypto::null_tid)
+  {
+    cryptonote::tx_source_entry s{};
+    s.amount = amount;
+    s.token_id = token;
+    s.outputs.resize(10);
+    return s;
+  }
+
+  // an address of nobody in the test: a payee, or the dummy address the
+  // wallet puts zero change on
+  cryptonote::account_public_address new_address()
+  {
+    cryptonote::account_base a;
+    a.generate();
+    return a.get_keys().m_account_address;
+  }
+
+  class TokenColdSummary : public TokenColdSign
+  {
+  protected:
+    void SetUp() override
+    {
+      TokenColdSign::SetUp();
+      own = w.get_address();
+      bob = new_address();
+      other_token.data[0] = 0x43;
+    }
+
+    // A token burn as transfer_selected_rct builds it: the only destination is
+    // a zero dummy; BDX change (if any) and token change go to the account's
+    // main address; with no BDX change the change entry carries a dummy
+    // address; a burn left with a single output gets a second, zero one.
+    wallet::tx_construction_data burn(uint64_t token_in, uint64_t burned, uint64_t bdx_in, uint64_t bdx_change, uint32_t account = 0) const
+    {
+      auto cd = make_cd(txtype::burn_token, {amount_op(op_type::burn_token, burned)});
+      const auto change_addr = w.get_subaddress({account, 0});
+      cd.subaddr_account = account;
+      cd.sources = {source_of(bdx_in), source_of(token_in, token_id)};
+      cd.dests.push_back(dest_to(cryptonote::account_public_address{}, 0));
+      cd.change_dts = bdx_change > 0 ? dest_to(change_addr, bdx_change) : dest_to(new_address(), 0);
+      cd.splitted_dsts.push_back(cd.change_dts);
+      if (token_in > burned)
+        cd.splitted_dsts.push_back(dest_to(change_addr, token_in - burned, token_id));
+      if (cd.splitted_dsts.size() < 2)
+        cd.splitted_dsts.push_back(dest_to(new_address(), 0));
+      return cd;
+    }
+
+    // A transfer of `sent` of `token` to `to` from account 0. With one
+    // destination, zero BDX change goes to a dummy address.
+    wallet::tx_construction_data token_transfer(const crypto::token_id& token, uint64_t token_in, uint64_t sent,
+        const cryptonote::account_public_address& to, uint64_t bdx_in, uint64_t bdx_change) const
+    {
+      wallet::tx_construction_data cd{};
+      cd.tx_type = txtype::standard;
+      cd.sources = {source_of(bdx_in), source_of(token_in, token)};
+      cd.dests.push_back(dest_to(to, sent, token));
+      cd.splitted_dsts = cd.dests;
+      cd.change_dts = bdx_change > 0 ? dest_to(own, bdx_change) : dest_to(new_address(), 0);
+      cd.splitted_dsts.push_back(cd.change_dts);
+      if (token_in > sent)
+        cd.splitted_dsts.push_back(dest_to(own, token_in - sent, token));
+      return cd;
+    }
+
+    wallet::tx_construction_data bdx_transfer(uint64_t sent, const cryptonote::account_public_address& to, uint64_t bdx_in, uint64_t bdx_change) const
+    {
+      wallet::tx_construction_data cd{};
+      cd.tx_type = txtype::standard;
+      cd.sources = {source_of(bdx_in)};
+      cd.dests.push_back(dest_to(to, sent));
+      cd.splitted_dsts = cd.dests;
+      cd.change_dts = dest_to(own, bdx_change);
+      cd.splitted_dsts.push_back(cd.change_dts);
+      return cd;
+    }
+
+    bool summarize(const std::vector<wallet::tx_construction_data>& txs)
+    {
+      error.clear();
+      return w.summarize_loaded_txs(txs.size(), [&txs](size_t n) -> const wallet::tx_construction_data& { return txs[n]; },
+          summary, error);
+    }
+
+    // what the prompt shows as sent to `addr`, change taken off
+    std::map<crypto::token_id, uint64_t> sent_to(const cryptonote::account_public_address& addr) const
+    {
+      const auto it = summary.destinations.find(addr);
+      return it == summary.destinations.end() ? std::map<crypto::token_id, uint64_t>{} : it->second.amounts;
+    }
+
+    size_t dummy_outputs() const
+    {
+      return std::count_if(summary.destinations.begin(), summary.destinations.end(),
+          [](const auto& d) { return d.second.amounts.empty(); });
+    }
+
+    using amounts = std::map<crypto::token_id, uint64_t>;
+
+    cryptonote::account_public_address own, bob;
+    crypto::token_id other_token{};
+    tools::wallet2::loaded_txs_summary summary;
+    std::string error;
+  };
+}
+
+TEST_F(TokenColdSummary, BurnLeavingTokenChangeShowsThatChangeAndNothingSentToSelf)
+{
+  // spend a 100-unit output, burn 60, get 40 back
+  ASSERT_TRUE(summarize({burn(100, 60, 1000, 900)})) << error;
+  EXPECT_EQ(summary.change, (amounts{{crypto::null_tid, 900}, {token_id, 40}}));
+  EXPECT_TRUE(sent_to(own).empty());
+  ASSERT_TRUE(summary.change_address.has_value());
+  EXPECT_EQ(*summary.change_address, own);
+  EXPECT_FALSE(summary.change_is_subaddress);
+  EXPECT_EQ(summary.inputs, (amounts{{crypto::null_tid, 1000}, {token_id, 100}}));
+  EXPECT_EQ(summary.fee, 100u);
+}
+
+TEST_F(TokenColdSummary, BurnOfTheWholeInputHasNoTokenChange)
+{
+  ASSERT_TRUE(summarize({burn(100, 100, 1000, 900)})) << error;
+  EXPECT_EQ(summary.change, (amounts{{crypto::null_tid, 900}}));
+  EXPECT_TRUE(sent_to(own).empty());
+  EXPECT_EQ(dummy_outputs(), 1u);
+  EXPECT_EQ(summary.fee, 100u);
+}
+
+TEST_F(TokenColdSummary, BurnWithNoBdxChangeIsAcceptedAndShowsTheRealChangeAddress)
+{
+  // the BDX inputs exactly cover the fee, so change_dts carries a dummy address
+  ASSERT_TRUE(summarize({burn(100, 60, 100, 0)})) << error;
+  EXPECT_EQ(summary.change, (amounts{{token_id, 40}}));
+  ASSERT_TRUE(summary.change_address.has_value());
+  EXPECT_EQ(*summary.change_address, own);
+  EXPECT_TRUE(sent_to(own).empty());
+  EXPECT_EQ(dummy_outputs(), 1u);
+  EXPECT_EQ(summary.fee, 100u);
+}
+
+TEST_F(TokenColdSummary, BurnFromAnotherAccountTakesTheChangeThere)
+{
+  w.add_subaddress_account("second");
+  const auto account1 = w.get_subaddress({1, 0});
+  ASSERT_TRUE(summarize({burn(100, 60, 1000, 900, 1)})) << error;
+  EXPECT_EQ(summary.change, (amounts{{crypto::null_tid, 900}, {token_id, 40}}));
+  ASSERT_TRUE(summary.change_address.has_value());
+  EXPECT_EQ(*summary.change_address, account1);
+  EXPECT_TRUE(summary.change_is_subaddress);
+  EXPECT_TRUE(sent_to(account1).empty());
+}
+
+TEST_F(TokenColdSummary, TokenTransferWithNoBdxChangeIsAccepted)
+{
+  ASSERT_TRUE(summarize({token_transfer(token_id, 100, 30, bob, 100, 0)})) << error;
+  EXPECT_EQ(sent_to(bob), (amounts{{token_id, 30}}));
+  EXPECT_EQ(summary.change, (amounts{{token_id, 70}}));
+  ASSERT_TRUE(summary.change_address.has_value());
+  EXPECT_EQ(*summary.change_address, own);
+  EXPECT_EQ(dummy_outputs(), 1u);
+}
+
+TEST_F(TokenColdSummary, TokenTransferToTwoPayeesWithNoBdxChangeShowsTheTokenChange)
+{
+  // with two destinations and no BDX change the wallet adds no change entry at all
+  const auto carol = new_address();
+  wallet::tx_construction_data cd{};
+  cd.tx_type = txtype::standard;
+  cd.sources = {source_of(100), source_of(100, token_id)};
+  cd.dests = {dest_to(bob, 30, token_id), dest_to(carol, 10, token_id)};
+  cd.splitted_dsts = cd.dests;
+  cd.splitted_dsts.push_back(dest_to(own, 60, token_id));
+  ASSERT_TRUE(summarize({cd})) << error;
+  EXPECT_EQ(sent_to(bob), (amounts{{token_id, 30}}));
+  EXPECT_EQ(sent_to(carol), (amounts{{token_id, 10}}));
+  EXPECT_TRUE(sent_to(own).empty());
+  EXPECT_EQ(summary.change, (amounts{{token_id, 60}}));
+}
+
+TEST_F(TokenColdSummary, TwoTransfersOfOneTokenInOneFile)
+{
+  ASSERT_TRUE(summarize({token_transfer(token_id, 100, 30, bob, 1000, 900),
+                         token_transfer(token_id, 50, 20, bob, 1000, 900)})) << error;
+  EXPECT_EQ(sent_to(bob), (amounts{{token_id, 50}}));
+  EXPECT_TRUE(sent_to(own).empty());
+  EXPECT_EQ(summary.change, (amounts{{crypto::null_tid, 1800}, {token_id, 100}}));
+  EXPECT_EQ(summary.inputs, (amounts{{crypto::null_tid, 2000}, {token_id, 150}}));
+  EXPECT_EQ(summary.fee, 200u);
+}
+
+TEST_F(TokenColdSummary, TransfersOfTwoTokensInOneFile)
+{
+  ASSERT_TRUE(summarize({token_transfer(token_id, 100, 30, bob, 1000, 900),
+                         token_transfer(other_token, 50, 20, bob, 1000, 900)})) << error;
+  EXPECT_EQ(sent_to(bob), (amounts{{token_id, 30}, {other_token, 20}}));
+  EXPECT_TRUE(sent_to(own).empty());
+  EXPECT_EQ(summary.change, (amounts{{crypto::null_tid, 1800}, {token_id, 70}, {other_token, 30}}));
+}
+
+TEST_F(TokenColdSummary, TokenTransferAndBdxPaymentToYourselfInOneFile)
+{
+  ASSERT_TRUE(summarize({token_transfer(token_id, 100, 30, bob, 1000, 900), bdx_transfer(500, own, 1000, 400)})) << error;
+  EXPECT_EQ(sent_to(bob), (amounts{{token_id, 30}}));
+  EXPECT_EQ(sent_to(own), (amounts{{crypto::null_tid, 500}}));
+  EXPECT_EQ(summary.change, (amounts{{crypto::null_tid, 1300}, {token_id, 70}}));
+  EXPECT_EQ(summary.fee, 200u);
+}
+
+TEST_F(TokenColdSummary, TokenTransferAndBdxTransferInOneFile)
+{
+  ASSERT_TRUE(summarize({token_transfer(token_id, 100, 30, bob, 1000, 900), bdx_transfer(500, bob, 1000, 400)})) << error;
+  EXPECT_EQ(sent_to(bob), (amounts{{crypto::null_tid, 500}, {token_id, 30}}));
+  EXPECT_TRUE(sent_to(own).empty());
+  EXPECT_EQ(summary.change, (amounts{{crypto::null_tid, 1300}, {token_id, 70}}));
+}
+
+TEST_F(TokenColdSummary, TokensSentToYourOwnAddressStayShownBesideTheChange)
+{
+  ASSERT_TRUE(summarize({token_transfer(token_id, 100, 30, own, 1000, 900)})) << error;
+  EXPECT_EQ(sent_to(own), (amounts{{token_id, 30}}));
+  EXPECT_EQ(summary.change, (amounts{{crypto::null_tid, 900}, {token_id, 70}}));
+}
+
+TEST_F(TokenColdSummary, RefusesSendingAndBurningMoreThanItSpends)
+{
+  auto cd = burn(100, 60, 1000, 900);
+  cd.dests.push_back(dest_to(bob, 50, token_id));
+  cd.splitted_dsts.push_back(dest_to(bob, 50, token_id));
+  EXPECT_FALSE(summarize({cd}));
+  EXPECT_NE(error.find("sends and burns more of token"), std::string::npos) << error;
+}
+
+TEST_F(TokenColdSummary, RefusesTokenChangeThatIsNotPaidBack)
+{
+  // the change output is 10 short, and the 10 go to someone else
+  auto cd = burn(100, 60, 1000, 900);
+  cd.splitted_dsts.back().amount = 30;
+  cd.splitted_dsts.push_back(dest_to(bob, 10, token_id));
+  EXPECT_FALSE(summarize({cd}));
+  EXPECT_NE(error.find("does not pay this wallet back the token change"), std::string::npos) << error;
+
+  // the whole change goes to someone else
+  cd = burn(100, 60, 1000, 900);
+  cd.splitted_dsts.back().addr = bob;
+  EXPECT_FALSE(summarize({cd}));
+  EXPECT_NE(error.find("does not pay this wallet back the token change"), std::string::npos) << error;
+}
+
+TEST_F(TokenColdSummary, RefusesSumsThatOverflow)
+{
+  // inputs of one transaction
+  auto cd = bdx_transfer(500, bob, 1000, 400);
+  cd.sources.push_back(source_of(MAX_AMOUNT));
+  EXPECT_FALSE(summarize({cd}));
+  EXPECT_NE(error.find("overflow"), std::string::npos) << error;
+
+  // inputs over the file
+  auto big = bdx_transfer(500, bob, MAX_AMOUNT / 2 + 1, MAX_AMOUNT / 2 + 1 - 600);
+  EXPECT_FALSE(summarize({big, big}));
+  EXPECT_NE(error.find("overflow"), std::string::npos) << error;
+
+  // outputs paid to one address: a real payment must not wrap to a small number
+  cd = bdx_transfer(500, bob, 1000, 400);
+  cd.splitted_dsts.push_back(dest_to(bob, MAX_AMOUNT));
+  EXPECT_FALSE(summarize({cd}));
+  EXPECT_NE(error.find("overflow"), std::string::npos) << error;
+
+  // the token amount sent plus the burn
+  cd = burn(100, 60, 1000, 900);
+  cd.dests.push_back(dest_to(bob, MAX_AMOUNT, token_id));
+  EXPECT_FALSE(summarize({cd}));
+  EXPECT_NE(error.find("overflow"), std::string::npos) << error;
+}
+
+TEST_F(TokenColdSummary, RefusesChangeToMoreThanOneAddress)
+{
+  w.add_subaddress_account("second");
+  EXPECT_FALSE(summarize({burn(100, 60, 1000, 900, 0), burn(100, 60, 1000, 900, 1)}));
+  EXPECT_NE(error.find("more than one address"), std::string::npos) << error;
+}
+
+TEST_F(TokenColdSummary, RefusesBdxChangeToAThirdParty)
+{
+  auto cd = bdx_transfer(500, bob, 1000, 400);
+  cd.change_dts.addr = bob;
+  cd.splitted_dsts.back().addr = bob;
+  EXPECT_FALSE(summarize({cd}));
+  EXPECT_NE(error.find("claimed change address does not belong to this wallet"), std::string::npos) << error;
+}
+
+TEST_F(TokenColdSummary, FeeCountsOnlyBdx)
+{
+  // 1000 BDX in, 900 BDX change: the fee is 100 whatever the burned tokens
+  EXPECT_EQ(tools::wallet2::native_fee(burn(100, 60, 1000, 900)), 100u);
+  EXPECT_EQ(tools::wallet2::native_fee(token_transfer(token_id, 100, 30, bob, 1000, 900)), 100u);
 }

@@ -9437,15 +9437,9 @@ bool simple_wallet::accept_loaded_tx(const std::function<size_t()> get_num_txes,
 {
   CHECK_IF_BACKGROUND_SYNCING("cannot load tx");
   // gather info to ask the user
-  std::map<crypto::token_id, uint64_t> amounts, amounts_to_dests, changes;
-  size_t min_ring_size = ~0;
-  struct dest_info {
-    std::string address;
-    std::map<crypto::token_id, uint64_t> amounts;
-  };
-  std::unordered_map<cryptonote::account_public_address, dest_info> dests;
-  int first_known_non_zero_change_index = -1;
   std::string payment_id_string = "";
+  // per transaction: the encrypted payment ID its integrated destinations are shown with
+  std::vector<std::optional<crypto::hash8>> encrypted_payment_ids(get_num_txes());
   // surface the transaction type/operation so a mint, burn or ownership
   // transfer cannot be presented to the signer as a plain fee-only transfer.
   std::set<std::string> tx_operations;
@@ -9477,7 +9471,6 @@ bool simple_wallet::accept_loaded_tx(const std::function<size_t()> get_num_txes,
       lock_lines += (boost::format(tr("Transaction %lu: %s\n")) % (unsigned long)(n + 1) % lock).str();
 
     std::vector<tx_extra_field> tx_extra_fields;
-    bool has_encrypted_payment_id = false;
     crypto::hash8 payment_id8 = crypto::null_hash8;
     if (cryptonote::parse_tx_extra(cd.extra, tx_extra_fields))
     {
@@ -9503,7 +9496,7 @@ bool simple_wallet::accept_loaded_tx(const std::function<size_t()> get_num_txes,
           else
           {
             payment_id_string += std::string("encrypted payment ID ") + tools::type_to_hex(payment_id8);
-            has_encrypted_payment_id = true;
+            encrypted_payment_ids[n] = payment_id8;
           }
         }
         else if (get_payment_id_from_tx_extra_nonce(extra_nonce.nonce, payment_id))
@@ -9515,103 +9508,16 @@ bool simple_wallet::accept_loaded_tx(const std::function<size_t()> get_num_txes,
         }
       }
     }
+  }
 
-    for (size_t s = 0; s < cd.sources.size(); ++s)
-    {
-      amounts[cd.sources[s].token_id] += cd.sources[s].amount;
-      size_t ring_size = cd.sources[s].outputs.size();
-      if (ring_size < min_ring_size)
-        min_ring_size = ring_size;
-    }
-    for (size_t d = 0; d < cd.splitted_dsts.size(); ++d)
-    {
-      const tx_destination_entry &entry = cd.splitted_dsts[d];
-      std::string address, standard_address = get_account_address_as_str(m_wallet->nettype(), entry.is_subaddress, entry.addr);
-      if (has_encrypted_payment_id && !entry.is_subaddress && standard_address != entry.original)
-      {
-        address = get_account_integrated_address_as_str(m_wallet->nettype(), entry.addr, payment_id8);
-        address += std::string(" (" + standard_address + " with encrypted payment id " + tools::type_to_hex(payment_id8) + ")");
-      }
-      else
-        address = standard_address;
-      auto i = dests.find(entry.addr);
-      if (i == dests.end())
-        dests.insert(std::make_pair(entry.addr, dest_info{address, {{entry.token_id, entry.amount}}}));
-      else
-        i->second.amounts[entry.token_id] += entry.amount;
-      amounts_to_dests[entry.token_id] += entry.amount;
-    }
-    std::map<crypto::token_id, uint64_t> explicit_amounts;
-    for (size_t d = 0; d < cd.dests.size(); ++d)
-      explicit_amounts[cd.dests[d].token_id] += cd.dests[d].amount;
-
-    if (cd.change_dts.amount > 0)
-    {
-      // do not trust the (possibly compromised) preparing wallet's claim
-      // that this output is "change". A real change output must resolve to one
-      // of this wallet's own subaddresses; otherwise a payment to a third party
-      // could be subtracted from the displayed amount and shown as change.
-      if (!m_wallet->get_subaddress_index(cd.change_dts.addr))
-      {
-        fail_msg_writer() << tr("Refusing to sign: the claimed change address does not belong to this wallet "
-                                "(a compromised watch-only wallet may be trying to disguise a payment to a third "
-                                "party as your change)");
-        return false;
-      }
-      auto it = dests.find(cd.change_dts.addr);
-      if (it == dests.end())
-      {
-        fail_msg_writer() << tr("Claimed change does not go to a paid address");
-        return false;
-      }
-      if (it->second.amounts[cd.change_dts.token_id] < cd.change_dts.amount)
-      {
-        fail_msg_writer() << tr("Claimed change is larger than payment to the change address");
-        return false;
-      }
-      if (first_known_non_zero_change_index == -1)
-        first_known_non_zero_change_index = n;
-      if (memcmp(&cd.change_dts.addr, &get_tx(first_known_non_zero_change_index).change_dts.addr, sizeof(cd.change_dts.addr)))
-      {
-        fail_msg_writer() << tr("Change goes to more than one address");
-        return false;
-      }
-      changes[cd.change_dts.token_id] += cd.change_dts.amount;
-      it->second.amounts[cd.change_dts.token_id] -= cd.change_dts.amount;
-      if (it->second.amounts[cd.change_dts.token_id] == 0)
-        it->second.amounts.erase(cd.change_dts.token_id);
-      if (it->second.amounts.empty())
-        dests.erase(cd.change_dts.addr);
-    }
-
-    for (const auto& [token_id, amt] : amounts)
-    {
-      if (token_id == crypto::null_tid)
-        continue;
-      uint64_t explicit_amt = explicit_amounts[token_id];
-      if (amt > explicit_amt)
-      {
-        uint64_t token_change = amt - explicit_amt;
-        auto it = dests.find(cd.change_dts.addr);
-        if (it != dests.end())
-        {
-          // a token-only transfer can have zero native change, so the
-          // check above may not have run. Re-verify the change address is ours
-          // with our own keys before crediting this token amount as change.
-          if (!m_wallet->get_subaddress_index(cd.change_dts.addr))
-          {
-            fail_msg_writer() << tr("Refusing to sign: the claimed token change address does not belong to this wallet");
-            return false;
-          }
-          changes[token_id] += token_change;
-          it->second.amounts[token_id] -= token_change;
-          if (it->second.amounts[token_id] == 0)
-            it->second.amounts.erase(token_id);
-          if (it->second.amounts.empty())
-            dests.erase(cd.change_dts.addr);
-        }
-      }
-    }
+  // the amounts, worked out from what the transactions really pay: refused when
+  // the change does not come back to this wallet or the sums do not add up
+  tools::wallet2::loaded_txs_summary summary;
+  std::string summary_error;
+  if (!m_wallet->summarize_loaded_txs(get_num_txes(), get_tx, summary, summary_error))
+  {
+    fail_msg_writer() << summary_error;
+    return false;
   }
 
   if (payment_id_string.empty())
@@ -9619,27 +9525,32 @@ bool simple_wallet::accept_loaded_tx(const std::function<size_t()> get_num_txes,
 
   std::string dest_string;
   size_t n_dummy_outputs = 0;
-  for (auto i = dests.begin(); i != dests.end(); )
+  for (const auto& [addr, dest] : summary.destinations)
   {
-    if (!i->second.amounts.empty())
+    if (dest.amounts.empty())
     {
-      std::string amounts_str;
-      for (const auto& [token_id, amt] : i->second.amounts)
-      {
-        if (amt == 0) continue;
-        if (!amounts_str.empty()) amounts_str += " and ";
-        amounts_str += format_amount_with_token_id(*m_wallet, amt, token_id == crypto::null_tid ? "" : tools::type_to_hex(token_id), true);
-      }
-      if (!amounts_str.empty())
-      {
-        if (!dest_string.empty())
-          dest_string += ", ";
-        dest_string += (boost::format(tr("sending %s to %s")) % amounts_str % i->second.address).str();
-      }
+      ++n_dummy_outputs;
+      continue;
+    }
+    const tx_destination_entry &entry = dest.entry;
+    std::string address, standard_address = get_account_address_as_str(m_wallet->nettype(), entry.is_subaddress, entry.addr);
+    const std::optional<crypto::hash8> &payment_id8 = encrypted_payment_ids[dest.tx_index];
+    if (payment_id8 && !entry.is_subaddress && standard_address != entry.original)
+    {
+      address = get_account_integrated_address_as_str(m_wallet->nettype(), entry.addr, *payment_id8);
+      address += std::string(" (" + standard_address + " with encrypted payment id " + tools::type_to_hex(*payment_id8) + ")");
     }
     else
-      ++n_dummy_outputs;
-    ++i;
+      address = standard_address;
+    std::string amounts_str;
+    for (const auto& [token_id, amt] : dest.amounts)
+    {
+      if (!amounts_str.empty()) amounts_str += " and ";
+      amounts_str += format_amount_with_token_id(*m_wallet, amt, token_id == crypto::null_tid ? "" : tools::type_to_hex(token_id), true);
+    }
+    if (!dest_string.empty())
+      dest_string += ", ";
+    dest_string += (boost::format(tr("sending %s to %s")) % amounts_str % address).str();
   }
   if (n_dummy_outputs > 0)
   {
@@ -9651,24 +9562,24 @@ bool simple_wallet::accept_loaded_tx(const std::function<size_t()> get_num_txes,
     dest_string = tr("with no destinations");
 
   std::string change_string;
-  if (!changes.empty())
+  if (summary.change_address)
   {
     std::string amounts_str;
-    for (const auto& [token_id, amt] : changes)
+    for (const auto& [token_id, amt] : summary.change)
     {
-      if (amt == 0) continue;
       if (!amounts_str.empty()) amounts_str += " and ";
       amounts_str += format_amount_with_token_id(*m_wallet, amt, token_id == crypto::null_tid ? "" : tools::type_to_hex(token_id), true);
     }
-    std::string address = get_account_address_as_str(m_wallet->nettype(), get_tx(0).subaddr_account > 0, get_tx(0).change_dts.addr);
+    std::string address = get_account_address_as_str(m_wallet->nettype(), summary.change_is_subaddress, *summary.change_address);
     change_string += (boost::format(tr("%s change to %s")) % amounts_str % address).str();
   }
   else
     change_string += tr("no change");
 
-  uint64_t fee = amounts[crypto::null_tid] - amounts_to_dests[crypto::null_tid];
+  const uint64_t fee = summary.fee;
+  const size_t min_ring_size = summary.min_ring_size;
   std::string total_amounts_str;
-  for (const auto& [token_id, amt] : amounts)
+  for (const auto& [token_id, amt] : summary.inputs)
   {
     if (amt == 0) continue;
     if (!total_amounts_str.empty()) total_amounts_str += " and ";

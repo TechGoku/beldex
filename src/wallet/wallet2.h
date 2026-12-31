@@ -947,6 +947,37 @@ private:
     // and how much of that returns to this wallet. Empty when the transaction locks nothing.
     std::string describe_output_lock(const wallet::tx_construction_data& cd) const;
 
+    // The amounts a signer approves for a file of loaded (unsigned or signed)
+    // transactions. Change is taken off an address only once the transaction is
+    // seen to pay at least that much back to this wallet there: the destinations
+    // the preparing wallet recorded (cd.dests) only give the expected change.
+    struct loaded_txs_summary
+    {
+      struct destination
+      {
+        cryptonote::tx_destination_entry entry;       // the first output to this address, for display
+        size_t tx_index = 0;                          // the transaction that output is in
+        std::map<crypto::token_id, uint64_t> amounts; // paid to it, change taken off; no zero entries
+      };
+      std::map<crypto::token_id, uint64_t> inputs;    // spent, per asset, over all the transactions
+      std::map<crypto::token_id, uint64_t> change;    // paid back to this wallet, per asset
+      std::optional<cryptonote::account_public_address> change_address;
+      bool change_is_subaddress = false;
+      // an address left with no amounts only received dummy (zero) outputs
+      std::unordered_map<cryptonote::account_public_address, destination> destinations;
+      uint64_t fee = 0;                               // BDX only
+      size_t min_ring_size = std::numeric_limits<size_t>::max();
+    };
+    // Fills `summary` for the `count` transactions `get_tx` returns. Returns false
+    // with `error` set when they must not be signed: sums that overflow, change
+    // that is not paid back to this wallet, change to more than one address, or
+    // a transaction that sends and burns more of a token than it spends.
+    bool summarize_loaded_txs(size_t count, const std::function<const wallet::tx_construction_data&(size_t)>& get_tx,
+        loaded_txs_summary& summary, std::string& error) const;
+    // The BDX fee of a transaction: BDX inputs minus BDX outputs. Token amounts
+    // are in other units, and a burned token amount is not part of the fee.
+    static uint64_t native_fee(const wallet::tx_construction_data& cd);
+
     // Decimal point of a privacy token, taken ONLY from a registration this
     // wallet has scanned (m_token_descriptors, keyed by the token id recomputed
     // from the registration's descriptor), never from the daemon's
