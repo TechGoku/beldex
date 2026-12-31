@@ -1,6 +1,6 @@
 // Copyright (c) 2026, The Beldex Project
 //
-// BELDEXAC-1680: a POS validator builds the signed block from its own pool. Txs of the block
+// A POS validator builds the signed block from its own pool. Txs of the block
 // template that it lacks are fetched from the block producer, which serves only txs of a template
 // it sent, by hash; the validator takes only txs it asked for.
 #include "gtest/gtest.h"

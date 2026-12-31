@@ -110,7 +110,7 @@ namespace cryptonote
   // from the native range proof, so it gets the same clawback as the native
   // proof does, computed on its own padded size. Without it a tx with many
   // token outputs paid for the proof's log-sized bytes but not for its
-  // linear verification cost (BELDEXAC-1864). The count comes from the outputs
+  // linear verification cost. The count comes from the outputs
   // rather than the proof so pruned and full weights agree.
   uint64_t get_token_range_proof_weight_clawback(const transaction &tx)
   {

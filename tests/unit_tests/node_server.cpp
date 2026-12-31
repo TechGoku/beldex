@@ -90,7 +90,7 @@ public:
     }
     return true;
   }
-  // Span tests (BELDEXAC-1482). With known_blocks set, have_block() answers from it and every
+  // Span tests. With known_blocks set, have_block() answers from it and every
   // block handled without failure is added to it. The hooks can throw or report failures; the
   // block hook also sees the txs the block carried.
   std::optional<std::unordered_set<crypto::hash>> known_blocks;
@@ -179,7 +179,7 @@ static bool is_blocked(Server &server, const epee::net_utils::network_address &a
 }
 
 // Uptime proofs are decoded by the core; a peer that has not finished the handshake must not get
-// that far (BELDEXAC-1454: a nested proof crashed nodes without any handshake).
+// that far (a nested proof crashed nodes without any handshake).
 TEST(uptime_proof_gate, dropped_before_the_handshake_handled_after)
 {
   test_core pr_core;
@@ -222,7 +222,7 @@ TEST(uptime_proof_gate, dropped_before_the_handshake_handled_after)
   EXPECT_EQ(pr_core.btencoded_uptime_proofs_seen, 2);
 }
 
-// BELDEXAC-1482: a sync span that cannot be added must leave the block queue (the queue always
+// A sync span that cannot be added must leave the block queue (the queue always
 // hands out its lowest filled span first, so a span left there blocks every later one), and only
 // the peer that sent it is dropped, not the connection whose reply started the adding.
 namespace
@@ -704,7 +704,7 @@ TEST(peerlist, oversized_remote_list_is_refused_and_the_gray_list_kept)
   }
 }
 
-// BELDEXAC-1331: one host could fill every inbound slot with sockets that never handshake.
+// One host could fill every inbound slot with sockets that never handshake.
 
 TEST(inbound_limits, ipv6_hosts_are_grouped_by_64)
 {

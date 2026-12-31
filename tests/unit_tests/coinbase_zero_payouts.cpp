@@ -198,7 +198,7 @@ TEST(CoinbaseZeroPayouts, TinyStakesGiveAZeroBeforeANonZeroShare)
 
 TEST(CoinbaseZeroPayouts, OperatorFeeJustUnder100PercentGivesTheSameSplit)
 {
-  // BELDEXAC-1364: normal stakes, fee of 100% minus 8,000,000,000 portions.
+  // Normal stakes, fee of 100% minus 8,000,000,000 portions.
   auto a = new_address(), b = new_address(), c = new_address();
   auto p = node_payout({{a, 2500 * beldex::COIN}, {b, 2500 * beldex::COIN}, {c, 5000 * beldex::COIN}}, SP - 8'000'000'000);
   EXPECT_EQ(split(p, R), (std::vector<uint64_t>{R - 1, 0, 1}));

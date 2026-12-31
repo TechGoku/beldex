@@ -72,7 +72,7 @@ TEST_F(WalletApiBns, RawAddressIsNotAffectedByTheGate)
 }
 
 // With a trusted daemon a name that cannot be resolved (here: no daemon answers) is an error, not
-// a dereference of an empty optional (BELDEXAC-1267).
+// a dereference of an empty optional.
 TEST_F(WalletApiBns, UnresolvableNameWithTrustedDaemonIsAnError)
 {
   m_wallet->setTrustedDaemon(true);

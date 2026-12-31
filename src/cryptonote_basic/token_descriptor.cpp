@@ -281,7 +281,7 @@ bool validate_token_descriptor(const token_descriptor_base& descriptor, std::str
     return false;
   }
   // meta_info is shown to signers and users; a control character in it can
-  // rewrite what a terminal or UI shows around it (BELDEXAC-1278).
+  // rewrite what a terminal or UI shows around it.
   if (token_text_has_display_controls(descriptor.meta_info))
   {
     error = "meta_info must not contain control or bidirectional-override characters";

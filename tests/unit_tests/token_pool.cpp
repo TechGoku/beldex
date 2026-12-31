@@ -549,10 +549,10 @@ TEST_F(TokenPool, UnverifiedOperationDoesNotHoldThePendingSlot)
 }
 } // namespace
 
-// Path A of the tx_extra parse-rule report: the fee the pool caches for a tx
-// when it arrives was read under the rules of the block expected then. The
-// block template must pay what the block it builds will be validated with,
-// computed from the tx under that block's version, not the cached value.
+// The fee the pool caches for a tx when it arrives was read under the rules
+// of the block expected then. The block template must pay what the block it
+// builds will be validated with, computed from the tx under that block's
+// version, not the cached value.
 TEST_F(TokenPool, TemplatePaysTheFeeUnderItsOwnVersion)
 {
   constexpr uint64_t F = 30 * beldex::COIN, BURN = 2 * beldex::COIN;
@@ -614,34 +614,61 @@ protected:
   {
     while (db->height() < height)
     {
-      const uint64_t h = db->height();
-      const keypair tx_key{hw::get_device("default")};
-      crypto::key_derivation derivation;
-      coin c{db->get_num_outputs(0), tx_key.pub, {}};
-      ASSERT_TRUE(crypto::generate_key_derivation(alice.get_keys().m_account_address.m_view_public_key, tx_key.sec, derivation));
-      ASSERT_TRUE(crypto::derive_public_key(derivation, 0, alice.get_keys().m_account_address.m_spend_public_key, c.key));
-      block blk{};
-      blk.major_version = get_network_version(FAKECHAIN, h);
-      blk.timestamp = h;
-      blk.prev_id = db->top_block_hash();
-      blk.miner_tx.version = txversion::v4_tx_types;
-      blk.miner_tx.vin.emplace_back(txin_gen{h});
-      blk.miner_tx.vout.push_back(tx_out{AMOUNT, txout_to_key{c.key}});
-      blk.miner_tx.output_unlock_times = {0};
-      add_tx_extra<tx_extra_pub_key>(blk.miner_tx, tx_key.pub);
-      {
-        db_wtxn_guard guard(db);
-        db->add_block({blk, block_to_blob(blk)}, 1, 1, h + 1, h + 1, {});
-        guard.stop();
-      }
-      coins.push_back(c);
-      ASSERT_EQ(db->height(), h + 1);
-      ASSERT_TRUE(pool.on_blockchain_inc(blk));
+      append_block({});
+      if (HasFatalFailure()) return;
     }
   }
+  // Adds the next block, paying Alice and holding `txs`, which are taken out of the pool first as
+  // block admission does. Without `tell_pool` the pool is not told, as on a node that stopped right
+  // after storing the block.
+  void append_block(const std::vector<transaction>& txs, bool tell_pool = true)
+  {
+    const uint64_t h = db->height();
+    const keypair tx_key{hw::get_device("default")};
+    crypto::key_derivation derivation;
+    coin c{db->get_num_outputs(0), tx_key.pub, {}};
+    ASSERT_TRUE(crypto::generate_key_derivation(alice.get_keys().m_account_address.m_view_public_key, tx_key.sec, derivation));
+    ASSERT_TRUE(crypto::derive_public_key(derivation, 0, alice.get_keys().m_account_address.m_spend_public_key, c.key));
+    block blk{};
+    blk.major_version = get_network_version(FAKECHAIN, h);
+    blk.timestamp = h;
+    blk.prev_id = db->top_block_hash();
+    blk.miner_tx.version = txversion::v4_tx_types;
+    blk.miner_tx.vin.emplace_back(txin_gen{h});
+    blk.miner_tx.vout.push_back(tx_out{AMOUNT, txout_to_key{c.key}});
+    blk.miner_tx.output_unlock_times = {0};
+    add_tx_extra<tx_extra_pub_key>(blk.miner_tx, tx_key.pub);
+    std::vector<std::pair<transaction, blobdata>> block_txs;
+    for (const auto& in : txs)
+    {
+      const auto id = get_transaction_hash(in);
+      if (pool.have_tx(id))
+      {
+        transaction taken;
+        blobdata blob;
+        size_t weight;
+        uint64_t fee;
+        bool relayed, do_not_relay, double_spend_seen;
+        ASSERT_TRUE(pool.take_tx(id, taken, blob, weight, fee, relayed, do_not_relay, double_spend_seen));
+      }
+      blk.tx_hashes.push_back(id);
+      block_txs.emplace_back(reload(in), tx_to_blob(in));
+    }
+    {
+      db_wtxn_guard guard(db);
+      db->add_block({blk, block_to_blob(blk)}, 1, 1, h + 1, h + 1, block_txs);
+      guard.stop();
+    }
+    coins.push_back(c);
+    ASSERT_EQ(db->height(), h + 1);
+    if (tell_pool)
+      ASSERT_TRUE(pool.on_blockchain_inc(blk));
+  }
   // Alice spends coins[real] to Bob, signed the way a wallet does at `version`.
-  // `paid` is the whole fee and `burn` the part of it that is burned.
-  transaction spend(size_t real, hf version, uint64_t paid = 20 * beldex::COIN, uint64_t burn = 15 * beldex::COIN)
+  // `paid` is the whole fee and `burn` the part of it that is burned; `extra` is passed to the
+  // tx builder.
+  transaction spend(size_t real, hf version, uint64_t paid = 20 * beldex::COIN, uint64_t burn = 15 * beldex::COIN,
+      const std::vector<uint8_t>& extra = {})
   {
     constexpr uint64_t SEND = 10 * beldex::COIN;
     const auto& bob_addr = bob.get_keys().m_account_address;
@@ -666,9 +693,39 @@ protected:
     crypto::secret_key tx_key;
     std::vector<crypto::secret_key> additional_tx_keys;
     if (!construct_tx_and_get_tx_key(alice.get_keys(), {{alice_addr.m_spend_public_key, {0, 0}}}, sources, destinations,
-            change, {}, built, 0, tx_key, additional_tx_keys, {rct::RangeProofType::PaddedBulletproof, 4}, nullptr, params))
+            change, extra, built, 0, tx_key, additional_tx_keys, {rct::RangeProofType::PaddedBulletproof, 4}, nullptr, params))
       throw std::runtime_error("Cannot build a transfer");
     return reload(built);
+  }
+  // An extra holding a collateral lock field. Next to the burn of spend(), it makes the burn
+  // unreadable under the rules from before the fork and readable from it.
+  static std::vector<uint8_t> collateral_lock_extra()
+  {
+    std::vector<uint8_t> extra;
+    if (!add_collateral_lock_to_tx_extra(extra, tx_extra_collateral_lock{}))
+      throw std::runtime_error("Cannot encode a collateral lock");
+    return extra;
+  }
+  // The miner fee a block of `version` pays for `in`: what block validation computes for it.
+  static uint64_t fee_under(const transaction& in, hf version)
+  {
+    uint64_t fee = 0;
+    if (!get_tx_miner_fee(in, fee, version))
+      throw std::runtime_error("Cannot compute a miner fee");
+    return fee;
+  }
+  // A template for the next block, built for its own version.
+  struct built_template { std::vector<crypto::hash> txs; uint64_t raw_fee, reward; };
+  built_template template_for_next_block()
+  {
+    block result{};
+    size_t weight;
+    uint64_t raw_fee, reward, governance;
+    const uint64_t height = db->height();
+    if (!pool.fill_block_template(result, 300000, beldex::COIN, weight, raw_fee, reward,
+            get_network_version(FAKECHAIN, height), height, governance))
+      throw std::runtime_error("Cannot build test template");
+    return {result.tx_hashes, raw_fee, reward};
   }
   // The smallest miner fee the rate from before the fork asks of a transfer like spend()'s. Only
   // meaningful while the chain is still before the fork.
@@ -886,7 +943,125 @@ TEST_F(LegacyRctWindow, StrandedTxsAreRemovedAtStartup)
   EXPECT_TRUE(pool.have_tx(current));
 }
 
-// BELDEXAC-1680: the pool lookup reported a tx it does not hold as found, with an empty blob. A POS
+// A collateral lock field next to the burn makes the burn unreadable under the rules from before the
+// privacy-token fork, so the miner fee of such a tx is the whole fee before the fork and the fee less
+// the burn from it. A tx stored before the fork kept the pre-fork number, and the first block of the
+// fork was built and checked with it: nodes that had stored the tx accepted a coinbase that also paid
+// out the burn, and every other node, and every later sync, rejected it. A block pays each tx's fee
+// computed under the block's own version.
+//
+// Here the tx is signed under the fork's rules and kept from a block (as a reorg returns txs to the
+// pool, and as older releases stored the txs of a block message) in the last block before the fork:
+// it is stored although its inputs fail.
+TEST_F(LegacyRctWindow, TxKeptFromABlockBeforeTheForkIsPaidUnderTheForkRules)
+{
+  constexpr uint64_t PAID = 20 * beldex::COIN, BURN = 15 * beldex::COIN;
+  const auto tx = spend(0, NEW, PAID, BURN, collateral_lock_extra());
+  const auto id = get_transaction_hash(tx);
+  ASSERT_EQ(fee_under(tx, OLD), PAID);
+  ASSERT_EQ(fee_under(tx, NEW), PAID - BURN);
+  ASSERT_FALSE(minable(tx));
+
+  ASSERT_TRUE(relay(tx, tx_pool_options::from_block()));
+  EXPECT_EQ(meta_fee(id), PAID);
+
+  grow_to(FORK);
+  ASSERT_TRUE(minable(tx));
+  EXPECT_EQ(meta_fee(id), PAID - BURN);
+  const auto first = template_for_next_block();
+  EXPECT_EQ(first.txs, std::vector<crypto::hash>{id});
+  EXPECT_EQ(first.raw_fee, PAID - BURN);
+  EXPECT_EQ(first.reward, PAID - BURN) << "the coinbase must not pay out the burn";
+}
+
+// Since the grace window, a tx signed before the fork and relayed the ordinary way also crosses it:
+// stored with the pre-fork fee, mined in the first block of the fork.
+TEST_F(LegacyRctWindow, TxRelayedBeforeTheForkIsPaidUnderTheForkRulesInTheWindow)
+{
+  constexpr uint64_t PAID = 20 * beldex::COIN, BURN = 15 * beldex::COIN;
+  const auto tx = spend(0, OLD, PAID, BURN, collateral_lock_extra());
+  const auto id = get_transaction_hash(tx);
+  ASSERT_TRUE(relay(tx));
+  EXPECT_EQ(meta_fee(id), PAID);
+
+  grow_to(FORK);
+  EXPECT_EQ(meta_fee(id), PAID - BURN);
+  const auto first = template_for_next_block();
+  EXPECT_EQ(first.txs, std::vector<crypto::hash>{id});
+  EXPECT_EQ(first.raw_fee, PAID - BURN);
+  EXPECT_EQ(first.reward, PAID - BURN) << "the coinbase must not pay out the burn";
+}
+
+// A node that stopped after storing the last block before the fork, before its pool was told,
+// computes the fees again when it starts.
+TEST_F(LegacyRctWindow, PoolRestartedAcrossTheForkUsesTheForkRules)
+{
+  constexpr uint64_t PAID = 20 * beldex::COIN, BURN = 15 * beldex::COIN;
+  const auto tx = spend(0, NEW, PAID, BURN, collateral_lock_extra());
+  const auto id = get_transaction_hash(tx);
+  ASSERT_TRUE(relay(tx, tx_pool_options::from_block()));
+  ASSERT_EQ(meta_fee(id), PAID);
+
+  append_block({}, /*tell_pool=*/false);
+  ASSERT_EQ(db->height(), FORK);
+  ASSERT_TRUE(pool.init(0));
+  EXPECT_EQ(meta_fee(id), PAID - BURN);
+  const auto first = template_for_next_block();
+  EXPECT_EQ(first.txs, std::vector<crypto::hash>{id});
+  EXPECT_EQ(first.reward, PAID - BURN);
+}
+
+// A reorg back across the fork returns the first fork block's txs to the pool under the rules of the
+// block they are now expected in, and the fees follow each further step back.
+TEST_F(LegacyRctWindow, ReorgAcrossTheForkFollowsTheRules)
+{
+  constexpr uint64_t PAID = 20 * beldex::COIN, BURN = 15 * beldex::COIN;
+  const auto tx = spend(0, NEW, PAID, BURN, collateral_lock_extra());
+  const auto id = get_transaction_hash(tx);
+  ASSERT_TRUE(relay(tx, tx_pool_options::from_block()));
+  grow_to(FORK);
+  append_block({tx});
+  ASSERT_EQ(db->height(), FORK + 1);
+  ASSERT_FALSE(pool.have_tx(id));
+
+  // Pop the first fork block: its tx is expected in a fork block again.
+  chain.pop_blocks(1);
+  ASSERT_EQ(db->height(), FORK);
+  ASSERT_TRUE(pool.have_tx(id));
+  EXPECT_EQ(meta_fee(id), PAID - BURN);
+  const auto again = template_for_next_block();
+  EXPECT_EQ(again.txs, std::vector<crypto::hash>{id});
+  EXPECT_EQ(again.reward, PAID - BURN);
+
+  // Pop the last block before the fork: the next block reads the burn as absent, as a node that
+  // first sees the tx in it does.
+  chain.pop_blocks(1);
+  ASSERT_EQ(db->height(), BEFORE);
+  EXPECT_EQ(meta_fee(id), PAID);
+  EXPECT_EQ(fee_under(tx, get_network_version(FAKECHAIN, BEFORE)), PAID);
+}
+
+// Control: without the collateral lock field the burn reads the same under both versions, and
+// nothing changes at the fork.
+TEST_F(LegacyRctWindow, BurnWithoutTheLockFieldIsPaidTheSameOnBothSides)
+{
+  constexpr uint64_t PAID = 20 * beldex::COIN, BURN = 15 * beldex::COIN;
+  const auto tx = spend(0, OLD, PAID, BURN);
+  const auto id = get_transaction_hash(tx);
+  ASSERT_EQ(fee_under(tx, OLD), PAID - BURN);
+  ASSERT_EQ(fee_under(tx, NEW), PAID - BURN);
+  ASSERT_TRUE(relay(tx));
+  EXPECT_EQ(meta_fee(id), PAID - BURN);
+  EXPECT_EQ(template_for_next_block().reward, PAID - BURN);
+
+  grow_to(FORK);
+  EXPECT_EQ(meta_fee(id), PAID - BURN);
+  const auto first = template_for_next_block();
+  EXPECT_EQ(first.txs, std::vector<crypto::hash>{id});
+  EXPECT_EQ(first.reward, PAID - BURN);
+}
+
+// The pool lookup reported a tx it does not hold as found, with an empty blob. A POS
 // validator then built the signed block with that empty blob, the fluffy-block handler never asked
 // for the missing tx, and a peer asking for txs got empty blobs back.
 TEST_F(TokenPool, PoolLookupReportsAnUnknownTxAsMissing)
@@ -913,7 +1088,7 @@ TEST_F(TokenPool, PoolLookupReportsAnUnknownTxAsMissing)
   EXPECT_EQ(reply.txs, std::vector<blobdata>{pooled_blob});
 }
 
-// BELDEXAC-1680: from POS_EMPTY_TEMPLATE_ROUND a block producer builds an empty block, which needs
+// From POS_EMPTY_TEMPLATE_ROUND a block producer builds an empty block, which needs
 // nothing from any pool, whatever its own pool holds.
 TEST_F(TokenPool, TemplateWithoutTxsIsAnEmptyBlock)
 {
@@ -981,7 +1156,7 @@ protected:
 };
 } // namespace
 
-// BELDEXAC-1680: the block producer's POS template carries the pool's txs in rounds 0 to
+// The block producer's POS template carries the pool's txs in rounds 0 to
 // POS_EMPTY_TEMPLATE_ROUND - 1 and none from that round on; its coinbase is then the empty block's.
 // The rounds are visited in an order that would show a template served from the cache for the
 // wrong round.

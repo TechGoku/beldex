@@ -22,7 +22,7 @@
 // txs that arrive inside a block. A rule that depends on chain state (the
 // HF22 privacy-token gate, the block weight limit) must not be cached: a
 // token tx refused before the fork would otherwise stay refused after it,
-// and the node would reject the block that mines it (BELDEXAC-1210).
+// and the node would reject the block that mines it.
 
 #include "gtest/gtest.h"
 
@@ -235,9 +235,9 @@ TEST(BadSemanticsCache, ClearEmptiesIt)
   EXPECT_FALSE(cache.contains(h, POST_FORK));
 }
 
-// The BELDEXAC-1210 sequence through the same decision core makes: a token
-// registration seen before the fork is refused but not cached, so the block
-// that mines it after the fork is not refused from the cache.
+// The fork crossing described at the top, through the same decision core makes:
+// a token registration seen before the fork is refused but not cached, so the
+// block that mines it after the fork is not refused from the cache.
 TEST(BadSemanticsCache, PreForkTokenTxIsNotRefusedAfterTheFork)
 {
   bad_semantics_cache cache{100};

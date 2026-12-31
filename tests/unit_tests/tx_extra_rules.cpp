@@ -125,7 +125,7 @@ TEST(tx_extra_rules, token_fields_make_a_pre_fork_extra_unreadable)
   EXPECT_EQ(post.size(), 4u);
 }
 
-// Path A of the report: the miner fee of [burn][collateral_lock] differs by the
+// Fees across the fork: the miner fee of [burn][collateral_lock] differs by the
 // burn between the two versions, so it has to be computed under the version of
 // the block that pays it, never taken from a value cached under another one.
 TEST(tx_extra_rules, miner_fee_follows_the_block_version)
@@ -178,7 +178,7 @@ TEST(tx_extra_rules, concurrent_readers_with_different_versions_agree_with_thems
   EXPECT_EQ(wrong.load(), 0);
 }
 
-// Path B of the report: a pre-fork stake tx carrying a collateral lock is not a
+// Replays after the fork: a pre-fork stake tx carrying a collateral lock is not a
 // stake to the network (pre-fork releases cannot parse its extra), so the
 // master node list must not read it as one when it replays that block after
 // the fork. It reads each block under the block's own version.

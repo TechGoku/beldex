@@ -901,7 +901,7 @@ uint64_t estimate_tx_weight(int n_inputs, int mixin, int n_outputs, size_t extra
 {
   size_t size = estimate_rct_tx_size(n_inputs, mixin, n_outputs, extra_size, clsag, bulletproof_plus, n_token_inputs, n_token_outputs);
   // The native range proof covers only the native outputs, and the token
-  // outputs have their own Bulletproof+ with its own clawback (BELDEXAC-1864),
+  // outputs have their own Bulletproof+ with its own clawback,
   // so mirror the daemon: one clawback per proof.
   //
   // Callers pass n_outputs = destinations (native and token) + native change,
@@ -2041,7 +2041,7 @@ std::vector<std::string> wallet2::describe_token_operation(const token_operation
 
   const std::string token_id_hex = tools::type_to_hex(details.token_id);
   // Every text field here may come from an unsigned transaction written by the
-  // online wallet, so none of it is trusted to be printable (BELDEXAC-1278):
+  // online wallet, so none of it is trusted to be printable:
   // control characters are shown as escapes instead of reaching the terminal.
   const auto text = [](std::string_view s) { return cryptonote::token_text_for_display(s); };
   const auto amount_str = [&details, &text](uint64_t amount) {

@@ -3,7 +3,7 @@
 // All rights reserved.
 //
 // Peer-supplied curve points that are not points at all must be refused, not thrown on: a key
-// image in a tx input, and an output commitment read while parsing a tx (BELDEXAC-1482).
+// image in a tx input, and an output commitment read while parsing a tx.
 
 #include "gtest/gtest.h"
 

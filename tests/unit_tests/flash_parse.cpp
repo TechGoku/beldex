@@ -84,7 +84,7 @@ TEST_F(FlashParse, CertificateForAPooledTxIsNotMissing)
   EXPECT_TRUE(missing.empty());
 }
 
-// BELDEXAC-1370: a flash is recorded only together with its tx.
+// A flash is recorded only together with its tx.
 
 // A flash with the approvals it needs in every subquorum; the signatures are not checked here.
 std::shared_ptr<flash_tx> approve(std::shared_ptr<flash_tx> btx)
