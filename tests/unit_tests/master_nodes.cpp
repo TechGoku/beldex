@@ -31,10 +31,13 @@
 #include "gtest/gtest.h"
 #include "cryptonote_core/master_node_list.h"
 #include "cryptonote_core/master_node_voting.h"
+#include "cryptonote_core/master_node_quorum_cop.h"
 #include "cryptonote_core/cryptonote_tx_utils.h"
 #include "cryptonote_basic/cryptonote_basic.h"
 #include "cryptonote_basic/verification_context.h"
 #include "cryptonote_config.h"
+#include <algorithm>
+#include <array>
 
 TEST(master_nodes, staking_requirement)
 {
@@ -503,4 +506,107 @@ TEST(master_nodes, master_node_get_locked_key_image_unlock_height)
     uint64_t unlock_height   = master_nodes::get_locked_key_image_unlock_height(cryptonote::MAINNET,curr_height, cryptonote::hf::hf17_POS);
     ASSERT_EQ(unlock_height, expected);
   }
+}
+
+// The per-IP limit counts the IP each node writes in its own uptime proof, and nobody checks that
+// claim. Registrations that were never fully funded are never tested themselves and cost nothing to
+// keep, so three of them registered early and claiming a newer node's IP used to make that node the
+// fourth on its own address: honest validators then decommissioned it and deregistered it.
+namespace {
+using namespace std::literals;
+constexpr uint32_t IP = 0x0a0b0c0d, OTHER_IP = 0x0a0b0c0e;
+constexpr uint64_t NOW = 1'800'000'000;
+constexpr auto VALIDITY = 2h + 5min;
+constexpr size_t LIMIT = master_nodes::MAX_ALLOWED_MASTERNODES_PER_IP;
+
+crypto::public_key key(uint8_t n)
+{
+  crypto::public_key k{};
+  k.data[0] = n;
+  return k;
+}
+
+master_nodes::ip_limit_node funded(uint8_t n, uint64_t height, uint32_t ip = IP)
+{
+  return {key(n), height, /*fully_funded=*/true, /*active=*/true, ip, NOW - 60};
+}
+
+master_nodes::ip_limit_node unfunded(uint8_t n, uint64_t height, uint32_t ip = IP)
+{
+  return {key(n), height, /*fully_funded=*/false, /*active=*/false, ip, NOW - 60};
+}
+
+size_t rank_of(const std::vector<master_nodes::ip_limit_node> &nodes, const master_nodes::ip_limit_node &node)
+{
+  return master_nodes::ip_limit_rank(master_nodes::build_ip_limit_table(nodes, NOW, VALIDITY), node.proof_ip, node.pubkey, node.registration_height);
+}
+} // namespace
+
+TEST(master_nodes_ip_limit, unfunded_claimants_do_not_count)
+{
+  const auto victim = funded(9, 500);
+  const std::vector<master_nodes::ip_limit_node> nodes{unfunded(1, 100), unfunded(2, 101), unfunded(3, 102), victim};
+  EXPECT_EQ(rank_of(nodes, victim), 0u);
+}
+
+TEST(master_nodes_ip_limit, three_earlier_funded_nodes_still_fail_a_fourth)
+{
+  auto fourth = funded(9, 500);
+  std::vector<master_nodes::ip_limit_node> nodes{funded(1, 100), funded(2, 101), funded(3, 102), fourth};
+  EXPECT_EQ(rank_of(nodes, fourth), LIMIT);
+  // The first three pass.
+  for (size_t i = 0; i < 3; ++i)
+    EXPECT_EQ(rank_of(nodes, nodes[i]), i);
+
+  // Decommissioned for failing, the fourth keeps failing rather than being recommissioned.
+  fourth.active = false;
+  nodes.back() = fourth;
+  EXPECT_EQ(rank_of(nodes, fourth), LIMIT);
+}
+
+TEST(master_nodes_ip_limit, stale_proofs_and_inactive_nodes_do_not_count)
+{
+  const auto fourth = funded(9, 500);
+  auto stale = funded(1, 100);
+  stale.proof_timestamp = NOW - std::chrono::seconds{VALIDITY}.count() - 1;
+  auto decommissioned = funded(2, 101);
+  decommissioned.active = false;
+  auto future = funded(3, 102);
+  future.proof_timestamp = NOW + 3600;
+  const std::vector<master_nodes::ip_limit_node> nodes{stale, decommissioned, future, funded(4, 103), fourth};
+  // Only node 4 counts before the fourth.
+  EXPECT_EQ(rank_of(nodes, fourth), 1u);
+
+  // A proof exactly at the validity limit still counts.
+  auto edge = funded(5, 99);
+  edge.proof_timestamp = NOW - std::chrono::seconds{VALIDITY}.count();
+  auto with_edge = nodes;
+  with_edge.push_back(edge);
+  EXPECT_EQ(rank_of(with_edge, fourth), 2u);
+}
+
+TEST(master_nodes_ip_limit, only_the_node_s_own_ip_counts)
+{
+  const auto node = funded(9, 500);
+  const std::vector<master_nodes::ip_limit_node> nodes{
+      funded(1, 100, OTHER_IP), funded(2, 101, OTHER_IP), funded(3, 102, OTHER_IP), funded(4, 103, /*ip=*/0), node};
+  EXPECT_EQ(rank_of(nodes, node), 0u);
+}
+
+TEST(master_nodes_ip_limit, equal_registration_heights_rank_the_same_for_any_input_order)
+{
+  std::vector<master_nodes::ip_limit_node> nodes{funded(5, 200), funded(3, 200), funded(4, 200), funded(1, 100), funded(2, 300)};
+  std::array<size_t, 6> expected{}; // by key
+  expected[1] = 0;                  // height 100
+  expected[3] = 1; expected[4] = 2; expected[5] = 3; // height 200, by pubkey
+  expected[2] = 4;                  // height 300
+  std::sort(nodes.begin(), nodes.end(), [](const auto &a, const auto &b) { return a.pubkey < b.pubkey; });
+  size_t orders = 0;
+  do
+  {
+    for (const auto &n : nodes)
+      ASSERT_EQ(rank_of(nodes, n), expected[n.pubkey.data[0]]) << "key " << +n.pubkey.data[0];
+    ++orders;
+  } while (std::next_permutation(nodes.begin(), nodes.end(), [](const auto &a, const auto &b) { return a.pubkey < b.pubkey; }));
+  EXPECT_EQ(orders, 120u);
 }

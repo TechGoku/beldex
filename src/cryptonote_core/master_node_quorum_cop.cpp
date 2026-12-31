@@ -38,6 +38,7 @@
 #include "common/util.h"
 #include "epee/net/local_ip.h"
 #include <oxenc/endian.h>
+#include <tuple>
 
 #include "common/beldex_integration_test_hooks.h"
 
@@ -76,9 +77,42 @@ namespace master_nodes
     m_last_checkpointed_height = 0;
   }
 
+  ip_limit_table build_ip_limit_table(const std::vector<ip_limit_node> &nodes, uint64_t now, std::chrono::seconds proof_validity)
+  {
+    ip_limit_table table;
+    const auto validity = static_cast<uint64_t>(proof_validity.count());
+    for (const auto &node : nodes)
+    {
+      // An unfunded registration is never tested itself and costs nothing to keep, and a stale
+      // proof says nothing about where the node is now: neither holds a slot.
+      if (!node.fully_funded || node.proof_ip == 0)
+        continue;
+      if (node.proof_timestamp > now || now - node.proof_timestamp > validity)
+        continue;
+      table[node.proof_ip].push_back({node.pubkey, node.registration_height, node.active});
+    }
+    return table;
+  }
+
+  size_t ip_limit_rank(const ip_limit_table &table, uint32_t ip, const crypto::public_key &pubkey, uint64_t registration_height)
+  {
+    const auto it = table.find(ip);
+    if (it == table.end())
+      return 0;
+    size_t rank = 0;
+    for (const auto &slot : it->second)
+    {
+      if (slot.pubkey == pubkey || !slot.active)
+        continue;
+      if (std::tie(slot.registration_height, slot.pubkey) < std::tie(registration_height, pubkey))
+        ++rank;
+    }
+    return rank;
+  }
+
   // Perform master node tests -- this returns true if the server node is in a good state, that is,
   // has submitted uptime proofs, participated in required quorums, etc.
-  master_node_test_results quorum_cop::check_master_node(std::map<uint32_t, std::vector<std::pair<crypto::public_key, uint64_t>>> multi_mns_list, hf hf_version, const crypto::public_key &pubkey, const master_node_info &info) const
+  master_node_test_results quorum_cop::check_master_node(const ip_limit_table &ip_slots, hf hf_version, const crypto::public_key &pubkey, const master_node_info &info) const
   {
     const auto& netconf = m_core.get_net_config();
 
@@ -86,6 +120,7 @@ namespace master_nodes
     bool ss_reachable = true, belnet_reachable = true;
     uint64_t timestamp = 0;
     decltype(std::declval<proof_info>().public_ips) ips{};
+    uint32_t proof_ip = 0;
 
     master_nodes::participation_history<master_nodes::checkpoint_participation_entry> checkpoint_participation{};
     master_nodes::participation_history<master_nodes::POS_participation_entry> POS_participation{};
@@ -101,6 +136,7 @@ namespace master_nodes
       belnet_reachable         = !proof.belnet_reachable.unreachable_for(unreachable_threshold);
       timestamp                = std::max(proof.timestamp, proof.effective_timestamp);
       ips                      = proof.public_ips;
+      proof_ip                 = proof.proof ? proof.proof->public_ip : 0;
       checkpoint_participation = proof.checkpoint_participation;
       POS_participation        = proof.POS_participation;
       timestamp_participation  = proof.timestamp_participation;
@@ -108,29 +144,14 @@ namespace master_nodes
 
     });
 
-    if (hf_version >= hf::hf19_enhance_bns) {
-
-      std::vector<std::pair<crypto::public_key, uint64_t>> multi_mns = multi_mns_list[ips[0].first];
-
-      // Sort the list
-      std::sort(multi_mns.begin(), multi_mns.end(), [](const auto &a, const auto &b){
-        return a.second < b.second;
-      });
-
-      // Find the position of pubkey in the vector
-      auto position = std::find_if(multi_mns.begin(), multi_mns.end(), [&](const auto &pair){
-        return pair.first == pubkey;
-      });
-
-      // Check if "pubkey" is found in the multi_mns list
-      if (position != multi_mns.end()) {
-        auto index_in_multi_mns = std::distance(multi_mns.begin(), position);
-
-        // Ensure the index is within allowed limits
-        if (index_in_multi_mns >= MAX_ALLOWED_MASTERNODES_PER_IP) {
-          LOG_PRINT_L1("This Master Node reached the maximum multinode: " << pubkey);
-          result.multi_mn_accept_range = false;
-        }
+    // The node is placed on the IP of its latest proof, the IP the slot table is keyed by. (Not
+    // public_ips[0]: after an IP change that can still hold the old IP.) A node without a proof
+    // fails the uptime test instead.
+    if (hf_version >= hf::hf19_enhance_bns && proof_ip != 0) {
+      const size_t rank = ip_limit_rank(ip_slots, proof_ip, pubkey, info.registration_height);
+      if (rank >= static_cast<size_t>(MAX_ALLOWED_MASTERNODES_PER_IP)) {
+        LOG_PRINT_L1("This Master Node reached the maximum multinode: " << pubkey << " (" << rank << " earlier nodes on its IP)");
+        result.multi_mn_accept_range = false;
       }
     }
 
@@ -257,7 +278,7 @@ namespace master_nodes
     return result;
   }
 
-  void quorum_cop::handling_master_nodes_states(std::map<uint32_t, std::vector<std::pair<crypto::public_key, uint64_t>>> multi_mns_list, const cryptonote::hf obligations_height_hf_version_, const cryptonote::hf hf_version,std::shared_ptr<const master_nodes::quorum> quorum,int index_in_group,uint64_t const latest_height)
+  void quorum_cop::handling_master_nodes_states(const ip_limit_table &ip_slots, const cryptonote::hf obligations_height_hf_version_, const cryptonote::hf hf_version,std::shared_ptr<const master_nodes::quorum> quorum,int index_in_group,uint64_t const latest_height)
   {
       //
       // NOTE: I am in the quorum
@@ -286,7 +307,7 @@ namespace master_nodes
         continue;
       }
 
-      auto test_results = check_master_node(multi_mns_list, obligations_height_hf_version_, node_key, info);  //MN proof Testing
+      auto test_results = check_master_node(ip_slots, obligations_height_hf_version_, node_key, info);  //MN proof Testing
       bool passed       = test_results.passed();
       LOG_PRINT_L3("process_quorums: check_master_node passed:");//TODO:VOTE
       LOG_PRINT_L3("NODE KEY:" << quorum->workers[node_index]);
@@ -363,7 +384,7 @@ namespace master_nodes
       LOG_PRINT_L3(good << " of " << total << " master nodes are active and passing checks; no state change votes required");
   }
 
-  void quorum_cop::handling_my_master_node_states(std::map<uint32_t, std::vector<std::pair<crypto::public_key, uint64_t>>> multi_mns_list, const cryptonote::hf obligations_height_hf_version, const cryptonote::hf hf_version, bool &tested_myself_once_per_block, std::chrono::seconds live_time)
+  void quorum_cop::handling_my_master_node_states(const ip_limit_table &ip_slots, const cryptonote::hf obligations_height_hf_version, const cryptonote::hf hf_version, bool &tested_myself_once_per_block, std::chrono::seconds live_time)
   {
     const auto& my_keys = m_core.get_master_keys();
     const auto states_array = m_core.get_master_node_list_state({my_keys.pub});
@@ -373,7 +394,7 @@ namespace master_nodes
       if (info.can_be_voted_on(m_obligations_height))
       {
         tested_myself_once_per_block = true;
-        auto my_test_results = check_master_node(multi_mns_list, obligations_height_hf_version, my_keys.pub, info);
+        auto my_test_results = check_master_node(ip_slots, obligations_height_hf_version, my_keys.pub, info);
         const bool print_failings = info.is_decommissioned() ||
           (info.is_active() && !my_test_results.passed() &&
             // Don't warn uptime proofs if the daemon is just recently started and is candidate for testing (i.e. restarting the daemon)
@@ -450,16 +471,20 @@ namespace master_nodes
       return;
 
     auto mn_infos = m_core.get_master_node_list_state();
-    std::map<uint32_t, std::vector<std::pair<crypto::public_key, uint64_t>>> multi_mns_list;
-    // Find the MultiMaster nodes
+    const auto& netconf = m_core.get_net_config();
+    // Who holds a slot on which IP, for the per-IP limit (see ip_limit_node).
+    std::vector<ip_limit_node> ip_nodes;
+    ip_nodes.reserve(mn_infos.size());
     for (auto &mn_info : mn_infos)
     {
+      ip_limit_node node{mn_info.pubkey, mn_info.info->registration_height, mn_info.info->is_fully_funded(), mn_info.info->is_active()};
       m_core.get_master_node_list().access_proof(mn_info.pubkey, [&](const proof_info &proof) {
-        auto& entry = multi_mns_list[proof.proof->public_ip];
-        entry.push_back({mn_info.pubkey, mn_info.info->registration_height});
+        node.proof_ip = proof.proof ? proof.proof->public_ip : 0;
+        node.proof_timestamp = proof.timestamp;
       });
+      ip_nodes.push_back(node);
     }
-    const auto& netconf = m_core.get_net_config();
+    const ip_limit_table ip_slots = build_ip_limit_table(ip_nodes, static_cast<uint64_t>(std::time(nullptr)), netconf.UPTIME_PROOF_VALIDITY);
 
     uint64_t const REORG_SAFETY_BUFFER_BLOCKS = (hf_version >= hf::hf13_checkpointing)
                                                     ? REORG_SAFETY_BUFFER_BLOCKS_POST_HF12
@@ -558,7 +583,7 @@ namespace master_nodes
             int index_in_group = voting_enabled ? find_index_in_quorum_group(quorum->validators, my_keys.pub) : -1;
             if (index_in_group >= 0)
             {
-              handling_master_nodes_states(multi_mns_list,obligations_height_hf_version,hf_version,quorum,index_in_group,latest_height);
+              handling_master_nodes_states(ip_slots,obligations_height_hf_version,hf_version,quorum,index_in_group,latest_height);
             }
             else if (!tested_myself_once_per_block && (find_index_in_quorum_group(quorum->workers, my_keys.pub) >= 0))
             {
@@ -566,7 +591,7 @@ namespace master_nodes
               // being tested. If so, check if we would be decommissioned
               // based on _our_ data and if so, report it to the user so they
               // know about it.
-              handling_my_master_node_states(multi_mns_list,obligations_height_hf_version,hf_version,tested_myself_once_per_block,live_time);
+              handling_my_master_node_states(ip_slots,obligations_height_hf_version,hf_version,tested_myself_once_per_block,live_time);
             }
           }
         }

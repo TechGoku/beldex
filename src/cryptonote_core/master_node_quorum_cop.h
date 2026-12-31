@@ -34,6 +34,8 @@
 #include "cryptonote_core/master_node_voting.h"
 #include <cassert>
 #include <mutex>
+#include <unordered_map>
+#include <chrono>
 
 namespace cryptonote
 {
@@ -85,6 +87,36 @@ namespace master_nodes
     }
   };
 
+  // The per-IP limit (MAX_ALLOWED_MASTERNODES_PER_IP). The IP of a node is the one its latest uptime
+  // proof claims, and nobody checks that claim, so only claims that cost their maker something
+  // count: a node holds a slot on its IP only if it is fully funded and its proof is fresh.
+  struct ip_limit_node
+  {
+    crypto::public_key pubkey;
+    uint64_t registration_height = 0;
+    bool fully_funded            = false;
+    bool active                  = false; // fully funded and not decommissioned
+    uint32_t proof_ip            = 0;     // public IP of the latest uptime proof (0: none yet)
+    uint64_t proof_timestamp     = 0;     // when that proof was received
+  };
+
+  struct ip_limit_slot
+  {
+    crypto::public_key pubkey;
+    uint64_t registration_height;
+    bool active;
+  };
+  using ip_limit_table = std::unordered_map<uint32_t, std::vector<ip_limit_slot>>;
+
+  // Groups the nodes that hold a slot by IP: fully funded, with a proof received no more than
+  // `proof_validity` before `now`.
+  ip_limit_table build_ip_limit_table(const std::vector<ip_limit_node> &nodes, uint64_t now, std::chrono::seconds proof_validity);
+
+  // The number of other active nodes holding a slot on `ip` that come before the given node, ordered
+  // by registration height, then pubkey. The node itself is ranked whatever its own state, so a
+  // decommissioned fourth node keeps failing instead of being recommissioned and failing again.
+  size_t ip_limit_rank(const ip_limit_table &table, uint32_t ip, const crypto::public_key &pubkey, uint64_t registration_height);
+
   struct master_node_test_results {
     bool uptime_proved            = true;
     bool single_ip                = true;
@@ -130,9 +162,9 @@ namespace master_nodes
   private:
     void process_quorums(cryptonote::block const &block);
     void quorum_checkpoint_handle(uint64_t const start_voting_from_height_,uint64_t const height, cryptonote::hf hf_version);
-    void handling_master_nodes_states(std::map<uint32_t, std::vector<std::pair<crypto::public_key, uint64_t>>> multi_mns_list, const cryptonote::hf obligations_height_hf_version_, const cryptonote::hf hf_version, std::shared_ptr<const master_nodes::quorum> quorum, int index_in_group, uint64_t const latest_height);
-    void handling_my_master_node_states(std::map<uint32_t, std::vector<std::pair<crypto::public_key, uint64_t>>> multi_mns_list, const cryptonote::hf obligations_height_hf_version,const cryptonote::hf hf_version, bool &tested_myself_once_per_block, std::chrono::seconds live_time);
-    master_node_test_results check_master_node(std::map<uint32_t, std::vector<std::pair<crypto::public_key, uint64_t>>> multi_mns_list, cryptonote::hf hf_version, const crypto::public_key &pubkey, const master_node_info &info) const;
+    void handling_master_nodes_states(const ip_limit_table &ip_slots, const cryptonote::hf obligations_height_hf_version_, const cryptonote::hf hf_version, std::shared_ptr<const master_nodes::quorum> quorum, int index_in_group, uint64_t const latest_height);
+    void handling_my_master_node_states(const ip_limit_table &ip_slots, const cryptonote::hf obligations_height_hf_version,const cryptonote::hf hf_version, bool &tested_myself_once_per_block, std::chrono::seconds live_time);
+    master_node_test_results check_master_node(const ip_limit_table &ip_slots, cryptonote::hf hf_version, const crypto::public_key &pubkey, const master_node_info &info) const;
 
     cryptonote::core& m_core;
     voting_pool       m_vote_pool;
