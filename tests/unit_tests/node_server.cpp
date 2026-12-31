@@ -40,6 +40,12 @@
 #include "cryptonote_protocol/cryptonote_protocol_handler.inl"
 #include "cryptonote_core/blockchain.h"
 
+#include <poll.h>
+#include <sys/socket.h>
+#include <thread>
+
+using namespace std::literals;
+
 #define MAKE_IPV4_ADDRESS(a,b,c,d) epee::net_utils::ipv4_network_address{MAKE_IP(a,b,c,d),0}
 #define MAKE_IPV4_ADDRESS_PORT(a,b,c,d,e) epee::net_utils::ipv4_network_address{MAKE_IP(a,b,c,d),e}
 #define MAKE_IPV4_SUBNET(a,b,c,d,e) epee::net_utils::ipv4_network_subnet{MAKE_IP(a,b,c,d),e}
@@ -641,6 +647,14 @@ struct node_server_test_access
   {
     return server.handle_remote_peerlist(peerlist, context);
   }
+  static auto& public_net_server(Server& server)
+  {
+    return server.m_network_zones.at(epee::net_utils::zone::public_).m_net_server;
+  }
+  static size_t incoming_connections(Server& server)
+  {
+    return server.get_incoming_connections_count();
+  }
 };
 }
 
@@ -688,6 +702,126 @@ TEST(peerlist, oversized_remote_list_is_refused_and_the_gray_list_kept)
     for (const auto& pe : gray)
       EXPECT_EQ(pe.adr.as<epee::net_utils::ipv4_network_address>().ip() & 0xff, 203u) << pe.adr.str();
   }
+}
+
+// BELDEXAC-1331: one host could fill every inbound slot with sockets that never handshake.
+
+TEST(inbound_limits, ipv6_hosts_are_grouped_by_64)
+{
+  const auto v6 = [](const char* ip) {
+    return epee::net_utils::network_address{epee::net_utils::ipv6_network_address{boost::asio::ip::make_address_v6(ip), 19090}};
+  };
+  EXPECT_TRUE(nodetool::is_same_host_group(v6("2001:db8:1:2::1"), v6("2001:db8:1:2:ffff::9")));
+  EXPECT_FALSE(nodetool::is_same_host_group(v6("2001:db8:1:2::1"), v6("2001:db8:1:3::1")));
+  // IPv4-mapped addresses are single IPv4 hosts, not one big /64
+  EXPECT_FALSE(nodetool::is_same_host_group(v6("::ffff:198.51.100.1"), v6("::ffff:198.51.100.2")));
+  EXPECT_TRUE(nodetool::is_same_host_group(v6("::ffff:198.51.100.1"), v6("::ffff:198.51.100.1")));
+  // IPv4 still compares the whole address, and the two families never match
+  EXPECT_TRUE(nodetool::is_same_host_group(MAKE_IPV4_ADDRESS_PORT(198,51,100,1,1), MAKE_IPV4_ADDRESS_PORT(198,51,100,1,2)));
+  EXPECT_FALSE(nodetool::is_same_host_group(MAKE_IPV4_ADDRESS_PORT(198,51,100,1,1), MAKE_IPV4_ADDRESS_PORT(198,51,100,2,1)));
+  EXPECT_FALSE(nodetool::is_same_host_group(MAKE_IPV4_ADDRESS_PORT(198,51,100,1,1), v6("::ffff:198.51.100.1")));
+}
+
+namespace {
+  // Opens a TCP connection to 127.0.0.1:port from the source address 127.0.0.<host>.
+  boost::asio::ip::tcp::socket connect_from(boost::asio::io_context& io, uint8_t host, uint16_t port)
+  {
+    using boost::asio::ip::tcp;
+    tcp::socket sock{io};
+    sock.open(tcp::v4());
+    sock.bind(tcp::endpoint{boost::asio::ip::make_address_v4("127.0.0." + std::to_string(host)), 0});
+    sock.connect(tcp::endpoint{boost::asio::ip::address_v4::loopback(), port});
+    return sock;
+  }
+
+  // True if the server closes the socket within `timeout`.
+  bool closed_by_server(boost::asio::ip::tcp::socket& sock, std::chrono::milliseconds timeout)
+  {
+    pollfd pfd{sock.native_handle(), POLLIN, 0};
+    if (::poll(&pfd, 1, timeout.count()) <= 0)
+      return false;
+    char c;
+    return ::recv(sock.native_handle(), &c, 1, MSG_PEEK | MSG_DONTWAIT) <= 0;
+  }
+
+  template <typename F>
+  bool wait_for(F&& cond, std::chrono::milliseconds timeout = 5s)
+  {
+    const auto end = std::chrono::steady_clock::now() + timeout;
+    while (!cond())
+    {
+      if (std::chrono::steady_clock::now() > end)
+        return false;
+      std::this_thread::sleep_for(10ms);
+    }
+    return true;
+  }
+}
+
+TEST(inbound_limits, idle_sockets_are_capped_per_host_and_the_oldest_evicted)
+{
+  test_core pr_core;
+  cryptonote::t_cryptonote_protocol_handler<test_core> cprotocol(pr_core);
+  Server server(cprotocol);
+  cprotocol.set_p2p_endpoint(&server);
+
+  boost::program_options::options_description desc_options("Command line options");
+  boost::program_options::options_description hidden("Hidden options");
+  cryptonote::core::init_options(desc_options);
+  Server::init_options(desc_options, hidden);
+  const char *argv[2] = {nullptr, nullptr};
+  boost::program_options::variables_map vm;
+  boost::program_options::store(boost::program_options::parse_command_line(1, argv, desc_options), vm);
+  constexpr uint16_t port = 48091;
+  vm.find(nodetool::arg_p2p_bind_port.name)->second = boost::program_options::variable_value(std::to_string(port), false);
+  vm.find(nodetool::arg_p2p_bind_ip.name)->second = boost::program_options::variable_value(std::string("127.0.0.1"), false);
+  boost::program_options::notify(vm);
+  ASSERT_TRUE(server.init(vm));
+
+  auto& net_server = nodetool::node_server_test_access::public_net_server(server);
+  ASSERT_TRUE(net_server.run_server(2, false));
+  const auto inbound = [&] { return nodetool::node_server_test_access::incoming_connections(server); };
+
+  boost::asio::io_context io;
+
+  // Mainnet allows as many inbound sockets per host as master nodes per IP, checked before
+  // any handshake.
+  {
+    const size_t per_host = nodetool::max_inbound_per_host(cryptonote::network_type::MAINNET);
+    ASSERT_EQ(per_host, static_cast<size_t>(master_nodes::MAX_ALLOWED_MASTERNODES_PER_IP));
+    std::vector<boost::asio::ip::tcp::socket> allowed;
+    for (size_t i = 0; i < per_host; ++i)
+    {
+      allowed.push_back(connect_from(io, 2, port));
+      ASSERT_TRUE(wait_for([&] { return inbound() == i + 1; })) << i;
+    }
+    auto extra = connect_from(io, 2, port);
+    EXPECT_TRUE(closed_by_server(extra, 5s));
+    for (auto& s : allowed)
+      EXPECT_FALSE(closed_by_server(s, 200ms));
+    EXPECT_EQ(inbound(), per_host);
+  }
+  ASSERT_TRUE(wait_for([&] { return inbound() == 0; }));
+
+  // Idle sockets from many hosts never exceed the pending cap; the oldest are closed to make
+  // room, so a new peer always gets in.
+  const size_t max_pending = std::max<size_t>(cryptonote::p2p::DEFAULT_CONNECTIONS_COUNT_IN, nodetool::MIN_PENDING_INBOUND_CONNECTIONS);
+  const size_t extra = 8;
+  std::vector<boost::asio::ip::tcp::socket> socks;
+  for (size_t i = 0; i < max_pending + extra; ++i)
+  {
+    socks.push_back(connect_from(io, static_cast<uint8_t>(10 + i), port));
+    ASSERT_TRUE(wait_for([&] { return inbound() == std::min(i + 1, max_pending); })) << i << ": " << inbound();
+  }
+  for (size_t i = 0; i < extra; ++i)
+    EXPECT_TRUE(closed_by_server(socks[i], 5s)) << i;
+  for (size_t i = extra; i < socks.size(); ++i)
+    EXPECT_FALSE(closed_by_server(socks[i], 50ms)) << i;
+  EXPECT_EQ(inbound(), max_pending);
+
+  socks.clear();
+  server.send_stop_signal();
+  net_server.server_stop();
 }
 
 namespace nodetool { template class node_server<cryptonote::t_cryptonote_protocol_handler<test_core>>; }

@@ -55,6 +55,7 @@
 #include "crypto/crypto.h"
 #include "epee/storages/levin_abstract_invoke2.h"
 #include "cryptonote_core/cryptonote_core.h"
+#include "cryptonote_core/master_node_rules.h"
 #include "net/parse.h"
 
 #include <fmt/core.h>
@@ -70,6 +71,39 @@ namespace nodetool
 {
 
   using epee::connection_id_t;
+
+  // Minimum number of inbound sockets allowed to sit before the handshake at the same time.
+  // The real cap is max(this, max_in_connection_count).
+  constexpr size_t MIN_PENDING_INBOUND_CONNECTIONS = 16;
+
+  // Most inbound connections accepted from one host (one IPv4 address or one IPv6 /64).
+  // Mainnet allows as many as the master nodes one IP may host, so each of them can connect;
+  // test networks often run many nodes on one machine.
+  inline size_t max_inbound_per_host(cryptonote::network_type nettype)
+  {
+    return nettype == cryptonote::network_type::MAINNET ? master_nodes::MAX_ALLOWED_MASTERNODES_PER_IP : 20;
+  }
+
+  // True if two addresses belong to the same host for connection limits. IPv4 compares the
+  // address; IPv6 compares the /64 prefix, because one host usually controls a whole /64.
+  inline bool is_same_host_group(const epee::net_utils::network_address& a, const epee::net_utils::network_address& b)
+  {
+    using epee::net_utils::address_type;
+    if (a.get_type_id() != b.get_type_id())
+      return false;
+    if (a.get_type_id() == address_type::ipv6)
+    {
+      const auto ia = a.as<epee::net_utils::ipv6_network_address>().ip();
+      const auto ib = b.as<epee::net_utils::ipv6_network_address>().ip();
+      // An IPv4-mapped address stands for a single IPv4 host: compare it whole.
+      if (ia.is_v4_mapped() || ib.is_v4_mapped())
+        return ia == ib;
+      const auto ba = ia.to_bytes();
+      const auto bb = ib.to_bytes();
+      return std::equal(ba.begin(), ba.begin() + 8, bb.begin());
+    }
+    return a.is_same_host(b);
+  }
 
   template<class t_payload_net_handler>
   node_server<t_payload_net_handler>::~node_server()
@@ -780,7 +814,9 @@ namespace nodetool
           {
             if (cntxt.m_is_income)
             {
-              ++number_of_in_peers;
+              // Sockets that never handshaked must not take an inbound peer slot.
+              if (cntxt.handshake_complete())
+                ++number_of_in_peers;
             }
             else
             {
@@ -2168,23 +2204,35 @@ namespace nodetool
       return 1;
     }
 
-    if (zone.m_current_number_of_in_peers >= zone.m_config.m_net_config.max_in_connection_count) // in peers limit
+    // Count handshaked inbound peers live: the monitor thread's count is up to a second old, so a
+    // burst of handshakes could overshoot it. This connection is still before_handshake (the state
+    // changes in process_payload_sync_data below), so it is not counted here.
+    size_t number_of_in_peers = 0;
+    zone.m_net_server.get_config_object().foreach_connection([&](const p2p_connection_context& cntxt)
+    {
+      if (cntxt.m_is_income && cntxt.handshake_complete())
+        ++number_of_in_peers;
+      return true;
+    });
+    if (number_of_in_peers >= zone.m_config.m_net_config.max_in_connection_count) // in peers limit
     {
       LOG_PRINT_CCONTEXT_L0( "COMMAND_HANDSHAKE came, but already have max incoming connections, so dropping this one.");
       drop_connection(context);
       return 1;
     }
-    LOG_PRINT_CC_L0(context,"process_payload_sync_data");
-    if(!m_payload_handler.process_payload_sync_data(std::move(arg.payload_data), context, true))
+
+    // Also checked when the socket is accepted; this catches two sockets from one host accepted at once.
+    if(has_too_many_connections(context.m_remote_address))
     {
-      LOG_PRINT_CCONTEXT_L0( "COMMAND_HANDSHAKE came, but process_payload_sync_data returned false, dropping connection.");
+      LOG_PRINT_CCONTEXT_L0("COMMAND_HANDSHAKE CONNECTION FROM " << context.m_remote_address.host_str() << " REFUSED, too many connections from the same address");
       drop_connection(context);
       return 1;
     }
 
-    if(has_too_many_connections(context.m_remote_address))
+    LOG_PRINT_CC_L0(context,"process_payload_sync_data");
+    if(!m_payload_handler.process_payload_sync_data(std::move(arg.payload_data), context, true))
     {
-      LOG_PRINT_CCONTEXT_L0("COMMAND_HANDSHAKE CONNECTION FROM " << context.m_remote_address.host_str() << " REFUSED, too many connections from the same address");
+      LOG_PRINT_CCONTEXT_L0( "COMMAND_HANDSHAKE came, but process_payload_sync_data returned false, dropping connection.");
       drop_connection(context);
       return 1;
     }
@@ -2502,12 +2550,12 @@ namespace nodetool
     if (address.get_zone() != epee::net_utils::zone::public_)
       return false; // Unable to determine how many connections from host
 
-    const size_t max_connections = m_nettype == cryptonote::network_type::MAINNET ? 1 : 20;
+    const size_t max_connections = max_inbound_per_host(m_nettype);
     size_t count = 0;
 
     m_network_zones.at(epee::net_utils::zone::public_).m_net_server.get_config_object().foreach_connection([&](const p2p_connection_context& cntxt)
     {
-      if (cntxt.m_is_income && cntxt.m_remote_address.is_same_host(address)) {
+      if (cntxt.m_is_income && is_same_host_group(cntxt.m_remote_address, address)) {
         count++;
 
         if (count > max_connections) {
@@ -2517,6 +2565,62 @@ namespace nodetool
       return true;
     });
     return count > max_connections;
+  }
+
+  template<class t_payload_net_handler>
+  bool node_server<t_payload_net_handler>::is_incoming_allowed(const epee::net_utils::network_address &address)
+  {
+    // Runs before the new socket is registered, so the counts below do not include it.
+    auto zone_it = m_network_zones.find(address.get_zone());
+    if (zone_it == m_network_zones.end())
+      return true;
+    network_zone& zone = zone_it->second;
+
+    // Tor/I2P inbound sockets all share one placeholder address, so a per-host limit is
+    // meaningless there; the pending cap below still applies.
+    const bool check_host = address.get_zone() == epee::net_utils::zone::public_;
+    const size_t max_per_host = max_inbound_per_host(m_nettype);
+    const size_t max_pending = std::max<size_t>(zone.m_config.m_net_config.max_in_connection_count, MIN_PENDING_INBOUND_CONNECTIONS);
+
+    size_t same_host = 0;
+    size_t pending = 0;
+    std::optional<connection_id_t> oldest_pending;
+    std::chrono::steady_clock::time_point oldest_started = std::chrono::steady_clock::time_point::max();
+
+    zone.m_net_server.get_config_object().foreach_connection([&](const p2p_connection_context& cntxt)
+    {
+      if (!cntxt.m_is_income)
+        return true;
+      if (check_host && is_same_host_group(cntxt.m_remote_address, address))
+        ++same_host;
+      if (!cntxt.handshake_complete())
+      {
+        ++pending;
+        if (cntxt.m_started < oldest_started)
+        {
+          oldest_started = cntxt.m_started;
+          oldest_pending = cntxt.m_connection_id;
+        }
+      }
+      return true;
+    });
+
+    if (check_host && same_host >= max_per_host)
+    {
+      MDEBUG("Refusing inbound connection from " << address.host_str() << ": already " << same_host << " connection(s) from this host");
+      return false;
+    }
+
+    // When the pending queue is full, close the oldest socket rather than refuse the new one:
+    // a real peer handshakes within a round trip, so sockets that have waited longest are the
+    // ones that are not going to. Refusing instead would let an attacker with enough addresses
+    // keep the queue full and block every new peer.
+    if (pending >= max_pending && oldest_pending)
+    {
+      MDEBUG("Too many inbound connections waiting for a handshake (" << pending << "), closing the oldest");
+      zone.m_net_server.get_config_object().close(*oldest_pending);
+    }
+    return true;
   }
 
   template<class t_payload_net_handler>

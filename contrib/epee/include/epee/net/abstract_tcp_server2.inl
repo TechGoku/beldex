@@ -188,6 +188,13 @@ PRAGMA_WARNING_DISABLE_VS(4355)
       return false;
     }
 
+    if(is_income && static_cast<shared_state&>(get_state()).pfilter && !static_cast<shared_state&>(get_state()).pfilter->is_incoming_allowed(context.m_remote_address))
+    {
+      MDEBUG("[sock " << socket().native_handle() << "] too many connections from " << context.m_remote_address.host_str() << ", shutdowning connection");
+      close();
+      return false;
+    }
+
     m_host = context.m_remote_address.host_str();
     try { host_count(m_host, 1); } catch(...) { /* ignore */ }
 

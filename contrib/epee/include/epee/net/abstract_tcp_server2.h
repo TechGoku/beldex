@@ -63,6 +63,9 @@ namespace net_utils
   struct i_connection_filter
   {
     virtual bool is_remote_host_allowed(const epee::net_utils::network_address &address, time_t *t = NULL)=0;
+    // Called for each accepted inbound socket before it is registered, so that per-host and
+    // pending-connection limits apply before the peer has sent anything.
+    virtual bool is_incoming_allowed(const epee::net_utils::network_address &address) { return true; }
   protected:
     virtual ~i_connection_filter(){}
   };
