@@ -2546,6 +2546,45 @@ end:
     auto locks = tools::unique_locks(m_transactions_lock, m_blockchain);
 
     m_txpool_max_weight = max_txpool_weight ? max_txpool_weight : DEFAULT_MEMPOOL_MAX_WEIGHT;
+    if (!index_stored_txs())
+      return false;
+
+    m_cookie = 0;
+
+    // The cached fees were computed when each tx arrived, possibly under the rules of an earlier
+    // version than the next block's (e.g. a node stopped just before a fork).
+    recompute_fees(m_blockchain.get_network_version());
+
+    // In case the node stopped before on_blockchain_inc could do this. No tx from before the end of
+    // the window is still pooled once MEMPOOL_TX_LIVETIME has passed.
+    if (const auto fork = hard_fork_begins(m_blockchain.nettype(), feature::PRIVACY_TOKENS))
+    {
+      const uint64_t height = m_blockchain.get_current_blockchain_height();
+      const uint64_t window_end = *fork + LEGACY_RCT_MESSAGE_GRACE_BLOCKS;
+      if (height >= window_end && height < window_end + MEMPOOL_TX_LIVETIME / TARGET_BLOCK_TIME)
+        remove_expired_legacy_rct_txs();
+    }
+
+    // Ignore deserialization error
+    return true;
+  }
+
+  //---------------------------------------------------------------------------------
+  bool tx_memory_pool::reload_from_db()
+  {
+    auto locks = tools::unique_locks(m_transactions_lock, m_blockchain);
+    if (!index_stored_txs())
+      return false;
+    // Cached input checks may refer to blocks of the aborted transaction.
+    m_input_cache.clear();
+    recompute_fees(m_blockchain.get_network_version());
+    ++m_cookie;
+    return true;
+  }
+
+  //---------------------------------------------------------------------------------
+  bool tx_memory_pool::index_stored_txs()
+  {
     m_txs_by_fee_and_receive_time.clear();
     m_spent_key_images.clear();
     m_pending_token_ops.clear();
@@ -2604,24 +2643,6 @@ end:
       }
       lock.commit();
     }
-
-    m_cookie = 0;
-
-    // The cached fees were computed when each tx arrived, possibly under the rules of an earlier
-    // version than the next block's (e.g. a node stopped just before a fork).
-    recompute_fees(m_blockchain.get_network_version());
-
-    // In case the node stopped before on_blockchain_inc could do this. No tx from before the end of
-    // the window is still pooled once MEMPOOL_TX_LIVETIME has passed.
-    if (const auto fork = hard_fork_begins(m_blockchain.nettype(), feature::PRIVACY_TOKENS))
-    {
-      const uint64_t height = m_blockchain.get_current_blockchain_height();
-      const uint64_t window_end = *fork + LEGACY_RCT_MESSAGE_GRACE_BLOCKS;
-      if (height >= window_end && height < window_end + MEMPOOL_TX_LIVETIME / TARGET_BLOCK_TIME)
-        remove_expired_legacy_rct_txs();
-    }
-
-    // Ignore deserialization error
     return true;
   }
 

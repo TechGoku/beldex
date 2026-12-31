@@ -2317,7 +2317,40 @@ struct replay_bns_tx
 
 void name_system_db::block_detach(cryptonote::Blockchain const &blockchain, uint64_t new_blockchain_height)
 {
-  prune_db(new_blockchain_height);
+  if (!db || new_blockchain_height == 0)
+    return;
+
+  // Prune and record the new top in one SQLite transaction. Otherwise the stored top stays a block
+  // that is no longer on the chain, and the next start drops every table and rescans from HF18.
+  scoped_db_transaction db_transaction(*this);
+  if (!db_transaction)
+    return;
+
+  uint64_t const processed_height   = last_processed_height;
+  crypto::hash const processed_hash = last_processed_hash;
+  if (!prune_db(new_blockchain_height))
+    return;
+
+  uint64_t const top_height = new_blockchain_height - 1;
+  if (processed_height < top_height)
+  {
+    // Never move forward: the blocks after the ones we processed still have to be scanned.
+    last_processed_height = processed_height;
+    last_processed_hash   = processed_hash;
+  }
+  else
+  {
+    last_processed_hash = blockchain.get_block_id_by_height(top_height);
+  }
+
+  if (!save_settings(last_processed_height, last_processed_hash, static_cast<int>(DB_VERSION)))
+  {
+    MERROR("Failed to record the BNS top after detaching to height " << top_height);
+    last_processed_height = processed_height;
+    last_processed_hash   = processed_hash;
+    return;
+  }
+  db_transaction.commit = true;
 }
 
 bool name_system_db::save_owner(bns::generic_owner const &owner, int64_t *row_id)

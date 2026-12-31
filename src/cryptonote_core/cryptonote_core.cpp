@@ -813,7 +813,8 @@ namespace cryptonote
     m_blockchain_storage.hook_init([this] { m_quorum_cop.init(); });
     m_blockchain_storage.hook_block_add([this] (const auto& info) { m_quorum_cop.block_add(info.block, info.txs); });
     m_blockchain_storage.hook_block_post_add([this] (const auto&) { update_omq_mns(); });
-    m_blockchain_storage.hook_blockchain_detached([this] (const auto& info) { m_quorum_cop.blockchain_detached(info.height, info.by_pop_blocks); });
+    // After an aborted batch the quorum cop being past the new height is expected, not an error.
+    m_blockchain_storage.hook_blockchain_detached([this] (const auto& info) { m_quorum_cop.blockchain_detached(info.height, info.by_pop_blocks || info.after_batch_abort); });
 
     // Checkpoints
     m_checkpoints_path = m_config_folder / fs::u8path(JSON_HASH_FILE_NAME);
@@ -2443,7 +2444,18 @@ namespace cryptonote
     }
     catch (...) {}
     m_incoming_tx_lock.unlock();
+    stop_if_blockchain_needs_restart();
     return success;
+  }
+  //-----------------------------------------------------------------------------------------------
+  void core::stop_if_blockchain_needs_restart()
+  {
+    // Raised once: graceful_exit() only asks the daemon to stop.
+    if (m_blockchain_storage.needs_restart() && !m_restart_requested.exchange(true))
+    {
+      MFATAL("Stopping: the master node list, BNS or pool is out of step with the database");
+      graceful_exit();
+    }
   }
 
   //-----------------------------------------------------------------------------------------------
@@ -2666,6 +2678,7 @@ namespace cryptonote
     m_block_rate_interval.do_call([this] { return check_block_rate(); });
     m_mn_proof_cleanup_interval.do_call([&mnl=m_master_node_list] { mnl.cleanup_proofs(); return true; });
     m_mn_list_store_interval.do_call([&mnl=m_master_node_list] { mnl.checkpoint_state(); return true; });
+    stop_if_blockchain_needs_restart(); // e.g. after a failed pop_blocks
 
     std::chrono::seconds lifetime{time(nullptr) - get_start_time()};
     if (m_master_node && lifetime > get_net_config().UPTIME_PROOF_STARTUP_DELAY) // Give us some time to connect to peers before sending uptimes

@@ -438,6 +438,8 @@ namespace master_nodes
     bool is_master_node(const crypto::public_key& pubkey, bool require_active = true) const;
     bool is_key_image_locked(crypto::key_image const &check_image, uint64_t *unlock_height = nullptr, master_node_info::contribution_t *the_locked_contribution = nullptr) const;
     uint64_t height() const { return m_state.height; }
+    /// Hash of the block the current state was built from; null before the first master node block.
+    crypto::hash top_block_hash() const { std::lock_guard lock{m_mn_mutex}; return m_state.block_hash; }
 
     /// Note(maxim): this should not affect thread-safety as the returned object is const
     ///

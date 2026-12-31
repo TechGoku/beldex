@@ -2015,10 +2015,14 @@ namespace master_nodes
                                                      const std::vector<cryptonote::transaction> &txs,
                                                      const master_node_keys *my_keys)
   {
+    uint64_t block_height  = cryptonote::get_block_height(block);
+    // Checked before anything changes: a state that is not exactly one block behind would record
+    // the block at the wrong height and pay the wrong master nodes from then on.
+    if (block_height != height + 1)
+      throw std::runtime_error{fmt::format("Master node state at height {} cannot apply block {} at height {}",
+          height, tools::type_to_hex(cryptonote::get_block_hash(block)), block_height)};
     ++height;
     bool need_swarm_update = false;
-    uint64_t block_height  = cryptonote::get_block_height(block);
-    assert(height == block_height);
     quorums                  = {};
     block_hash               = cryptonote::get_block_hash(block);
     const auto hf_version = block.major_version;
@@ -2655,6 +2659,7 @@ namespace master_nodes
     if (block.major_version < hf::hf9_master_nodes)
       return;
 
+    std::lock_guard lock(m_mn_mutex);
     uint64_t block_height         = cryptonote::get_block_height(block);
     state_t const *starting_state = nullptr;
     crypto::hash const block_hash = get_block_hash(block);
@@ -2690,13 +2695,20 @@ namespace master_nodes
     // NOTE: Generate the next Master Node list state from this Alt block.
     state_t alt_state = *starting_state;
     alt_state.update_from_block(m_blockchain.get_db(), m_blockchain.nettype(), m_transient.state_history, m_transient.state_archive, m_transient.alt_state, block, info.txs, m_master_node_keys);
-    auto alt_it = m_transient.alt_state.find(block_hash);
-    if (alt_it != m_transient.alt_state.end())
-      alt_it->second = std::move(alt_state);
-    else
-      m_transient.alt_state.emplace(block_hash, std::move(alt_state));
 
-    verify_block(block, true /*alt_block*/, info.checkpoint);
+    // verify_block() reads this block's quorums from the stored state, so it is stored first. It is
+    // kept only if the block verifies: a stored state makes any later copy of the block skip
+    // verification (the early return above).
+    m_transient.alt_state.insert_or_assign(block_hash, std::move(alt_state));
+    try
+    {
+      verify_block(block, true /*alt_block*/, info.checkpoint);
+    }
+    catch (...)
+    {
+      m_transient.alt_state.erase(block_hash);
+      throw;
+    }
   }
 
   //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

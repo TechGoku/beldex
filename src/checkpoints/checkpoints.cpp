@@ -217,9 +217,11 @@ namespace cryptonote
         update_checkpoint(*info.checkpoint);
   }
   //---------------------------------------------------------------------------
-  void checkpoints::blockchain_detached(uint64_t height)
+  void checkpoints::blockchain_detached(uint64_t height, bool db_restored)
   {
     m_last_cull_height = std::min(m_last_cull_height, height);
+    if (db_restored)
+      return;
 
     checkpoint_t top_checkpoint;
     auto guard = db_wtxn_guard(m_db);

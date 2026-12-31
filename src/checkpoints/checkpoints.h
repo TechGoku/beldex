@@ -113,7 +113,10 @@ namespace cryptonote
   {
   public:
     void block_add(const block_add_info& info);
-    void blockchain_detached(uint64_t height);
+    // `height` is the new chain height. With `db_restored` the database transaction that held the
+    // detached blocks was aborted, so the stored checkpoints already belong to the kept chain and
+    // only the cull position has to move back.
+    void blockchain_detached(uint64_t height, bool db_restored = false);
 
     bool get_checkpoint(uint64_t height, checkpoint_t &checkpoint) const;
     /**

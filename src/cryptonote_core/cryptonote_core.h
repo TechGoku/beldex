@@ -821,6 +821,12 @@ namespace cryptonote
      void graceful_exit();
 
      /**
+      * @brief calls graceful_exit() (once) when the blockchain could not restore the master node
+      * list, BNS or pool after an aborted batch; see Blockchain::needs_restart()
+      */
+     void stop_if_blockchain_needs_restart();
+
+     /**
       * @brief stops the daemon running
       *
       * @note see graceful_exit()
@@ -1279,6 +1285,7 @@ namespace cryptonote
      tools::periodic_task m_systemd_notify_interval{10s};
 
      std::atomic<bool> m_starter_message_showed; //!< has the "daemon will sync now" message been shown?
+     std::atomic<bool> m_restart_requested{false}; //!< stop_if_blockchain_needs_restart() has asked the daemon to stop
 
      uint64_t m_target_blockchain_height; //!< blockchain height target
 

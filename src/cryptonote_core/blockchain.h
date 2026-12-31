@@ -265,9 +265,17 @@ namespace cryptonote
      *
      * @param force_sync if true, and Blockchain is handling syncing to disk, always sync
      *
-     * @return true
+     * @return false if the batch could not be ended, or was aborted and the master node list,
+     * BNS or pool could not be brought back in step with the database (see needs_restart())
      */
     bool cleanup_handle_incoming_blocks(bool force_sync = false);
+
+    /**
+     * @brief true once an aborted database transaction left the master node list, BNS or pool
+     * out of step with the database and they could not be restored. No more blocks are taken
+     * and the node has to stop; a restart rebuilds them from the database.
+     */
+    bool needs_restart() const { return m_needs_restart; }
 
     /**
      * @brief search the blockchain for a transaction by hash
@@ -1182,6 +1190,10 @@ namespace cryptonote
 
 
     bool m_batch_success;
+    // Lowest chain height reached since the current database batch began (blocks popped inside
+    // it lower it). Below it nothing was changed by the batch.
+    uint64_t m_batch_low_height = 0;
+    std::atomic<bool> m_needs_restart{false};
 
     // for prepare_handle_incoming_blocks
     uint64_t m_prepare_height;
@@ -1391,6 +1403,21 @@ namespace cryptonote
      * @return false if something goes wrong with reverting (very bad), otherwise true
      */
     bool rollback_blockchain_switching(const std::list<block_and_checkpoint>& original_chain, uint64_t rollback_height);
+
+    /**
+     * @brief brings everything kept outside the database back in step with it after a
+     * database batch was aborted
+     *
+     * The abort returns the database to its state before the batch, but the master node list,
+     * BNS (its own SQLite file), the other block hooks, the pool's in-memory indexes and the
+     * block caches still hold whatever the batch did. This moves them back to `low_height` and
+     * replays the stored blocks from there. Callers hold the pool and blockchain locks.
+     *
+     * @param low_height the lowest chain height the aborted batch reached
+     *
+     * @return false if they could not be restored; needs_restart() is then set
+     */
+    bool restore_after_batch_abort(uint64_t low_height);
 
     /**
      * @brief gets recent block weights for median calculation

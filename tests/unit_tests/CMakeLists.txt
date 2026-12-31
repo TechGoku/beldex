@@ -127,7 +127,8 @@ add_executable(unit_tests
   ringdb.cpp
   wipeable_string.cpp
   aligned.cpp
-  bad_semantics_cache.cpp)
+  bad_semantics_cache.cpp
+  batch_abort_restore.cpp)
 
 target_link_libraries(unit_tests
   PRIVATE

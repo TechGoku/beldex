@@ -370,6 +370,16 @@ namespace cryptonote
     bool init(size_t max_txpool_weight = 0);
 
     /**
+     * @brief rebuilds the in-memory indexes from the stored pool transactions
+     *
+     * For use after a database transaction that changed the stored pool was aborted: the rows
+     * are back as they were, but the indexes still reflect the aborted changes.
+     *
+     * @return false if the stored transactions could not be indexed
+     */
+    bool reload_from_db();
+
+    /**
      * @brief attempts to save the transaction pool state to disk
      *
      * Currently fails (returns false) if the data directory from init()
@@ -688,6 +698,15 @@ namespace cryptonote
      * @param version the version of the next block
      */
     void recompute_fees(hf version);
+
+    /**
+     * @brief rebuild the in-memory indexes (fee order, spent key images, token operations,
+     * total weight) from the stored pool transactions, dropping any stored tx that cannot be
+     * parsed. Callers must hold m_transactions_lock and the blockchain lock.
+     *
+     * @return false if a stored tx's key images could not be indexed
+     */
+    bool index_stored_txs();
 
     /**
      * @brief drop pooled txs that can never be mined because the grace window for the pre-fork

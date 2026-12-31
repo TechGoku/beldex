@@ -543,9 +543,10 @@ static bool exec_detach_hooks(
         uint64_t detach_height,
         std::vector<BlockchainDetachedHook> hooks, // have to change
         bool by_pop_blocks,
-        bool load_missing_blocks = true) {
+        bool load_missing_blocks = true,
+        bool after_batch_abort = false) {
 
-    detached_info hook_data{detach_height, by_pop_blocks};
+    detached_info hook_data{detach_height, by_pop_blocks, after_batch_abort};
     for (const auto& hook : hooks)
         hook(hook_data);
 
@@ -721,7 +722,7 @@ bool Blockchain::init(BlockchainDB* db, sqlite3 *bns_db, const network_type nett
   }
 
   hook_block_add([this] (const auto& info) { m_checkpoints.block_add(info); });
-  hook_blockchain_detached([this] (const auto& info) { m_checkpoints.blockchain_detached(info.height); });
+  hook_blockchain_detached([this] (const auto& info) { m_checkpoints.blockchain_detached(info.height, info.after_batch_abort); });
   for (const auto& hook : m_init_hooks)
     hook();
 
@@ -815,6 +816,8 @@ void Blockchain::pop_blocks(uint64_t nblocks)
   auto lock = tools::unique_locks(m_tx_pool, *this);
 
   bool stop_batch = m_db->batch_start();
+  if (stop_batch)
+    m_batch_low_height = m_db->height();
   auto hf_version = get_network_version();
   uint64_t blocks_expected_per_day = (hf_version >= hf::hf17_POS) ? BLOCKS_PER_DAY : old::BLOCKS_PER_DAY_12 ;
   try
@@ -842,7 +845,14 @@ void Blockchain::pop_blocks(uint64_t nblocks)
   {
     LOG_ERROR("Error when popping blocks after processing " << i << " blocks: " << e.what());
     if (stop_batch)
+    {
+      // The blocks popped so far come back with the abort, but BNS has already dropped their
+      // names and the pool has taken their txs back: restore those to the database.
       m_db->batch_abort();
+      restore_after_batch_abort(m_batch_low_height);
+    }
+    else
+      m_batch_success = false; // inside a block batch: its cleanup aborts it and restores
     return;
   }
 
@@ -870,6 +880,7 @@ block Blockchain::pop_block_from_blockchain()
   try
   {
     m_db->pop_block(popped_block, popped_txs);
+    m_batch_low_height = std::min(m_batch_low_height, m_db->height());
   }
   // anything that could cause this to throw is likely catastrophic,
   // so we re-throw
@@ -1192,12 +1203,115 @@ bool Blockchain::rollback_blockchain_switching(const std::list<block_and_checkpo
   return true;
 }
 //------------------------------------------------------------------
+bool Blockchain::restore_after_batch_abort(uint64_t low_height)
+{
+  LOG_PRINT_L3("Blockchain::" << __func__);
+  std::unique_lock lock{*this};
+
+  const uint64_t db_height = m_db->height();
+  low_height = std::min(low_height, db_height);
+  MGINFO_RED("A database batch was aborted; restoring the master node list, BNS and pool to the stored chain at height "
+      << db_height - 1 << " (replaying from height " << low_height << ")");
+
+  bool ok = true;
+  try
+  {
+    // Caches built from blocks of the aborted batch.
+    m_cache.m_timestamps_and_difficulties_height = 0;
+    invalidate_block_template_cache();
+    m_blocks_longhash_table.clear();
+    m_scan_table.clear();
+    m_blocks_txs_check.clear();
+    {
+      // As init() does: this also records the largest block size, so it needs a write txn.
+      db_txn_guard txn_guard(m_db, m_db->is_read_only());
+      if (!update_next_cumulative_weight_limit())
+      {
+        MERROR("Failed to update the next cumulative weight limit");
+        ok = false;
+      }
+    }
+
+    // BNS is a separate SQLite database: names written for blocks of the batch are still there.
+    m_bns_db.block_detach(*this, low_height);
+
+    // The master node list and the other hooks go back to low_height; then the stored blocks
+    // from there are replayed into the master node list and BNS. Stored checkpoints are already
+    // right and are left alone.
+    if (!exec_detach_hooks(*this, low_height, m_blockchain_detached_hooks, /*by_pop_blocks=*/false,
+            /*load_missing_blocks=*/true, /*after_batch_abort=*/true))
+    {
+      MERROR("Failed to replay the stored blocks into the master node list and BNS");
+      ok = false;
+    }
+
+    // The stored pool is back as it was, but the pool's indexes still reflect the batch.
+    if (!m_tx_pool.reload_from_db())
+    {
+      MERROR("Failed to rebuild the transaction pool from the database");
+      ok = false;
+    }
+  }
+  catch (const std::exception &e)
+  {
+    MERROR("Exception while restoring after an aborted batch: " << e.what());
+    ok = false;
+  }
+
+  if (ok)
+  {
+    const uint64_t top_height = db_height - 1;
+    const crypto::hash top_hash = m_db->top_block_hash();
+    if (auto mn_start = hard_fork_begins(m_nettype, hf::hf9_master_nodes); mn_start && top_height >= *mn_start)
+    {
+      if (m_master_node_list.height() != top_height || m_master_node_list.top_block_hash() != top_hash)
+      {
+        MERROR("Master node list is at height " << m_master_node_list.height() << " (block " << m_master_node_list.top_block_hash()
+            << ") instead of " << top_height << " (block " << top_hash << ")");
+        ok = false;
+      }
+    }
+    if (m_bns_db.db && top_height >= hard_fork_begins(m_nettype, hf::hf18_bns).value_or(0) && m_bns_db.height() != top_height)
+    {
+      MERROR("BNS is at height " << m_bns_db.height() << " instead of " << top_height);
+      ok = false;
+    }
+  }
+
+  if (!ok)
+  {
+    m_needs_restart = true;
+    MFATAL("Could not bring the master node list, BNS and pool back in step with the database after an aborted batch. "
+        "The node takes no more blocks and must be restarted, which rebuilds them from the database.");
+  }
+  return ok;
+}
+//------------------------------------------------------------------
 bool Blockchain::flash_rollback(uint64_t rollback_height)
 {
   auto lock = tools::unique_locks(m_tx_pool, *this);
   bool stop_batch = m_db->batch_start();
+  if (stop_batch)
+    m_batch_low_height = m_db->height();
   MDEBUG("Rolling back to height " << rollback_height);
-  bool ret = rollback_blockchain_switching({}, rollback_height);
+  bool ret = false;
+  try
+  {
+    ret = rollback_blockchain_switching({}, rollback_height);
+  }
+  catch (const std::exception &e)
+  {
+    // A pop failed. Left open, the batch would make every later batch_start() wait for ever.
+    MERROR("Failed to roll back to height " << rollback_height << ": " << e.what());
+    if (!stop_batch)
+    {
+      m_batch_success = false; // inside a block batch: its cleanup aborts it and restores
+      throw;
+    }
+    m_db->batch_abort();
+    restore_after_batch_abort(m_batch_low_height);
+    return false;
+  }
   if (stop_batch)
     m_db->batch_stop();
   return ret;
@@ -1251,12 +1365,26 @@ bool Blockchain::switch_to_alternative_blockchain(const std::list<block_extended
     if(!r || !bvc.m_added_to_main_chain)
     {
       MERROR("Failed to switch to alternative blockchain");
+      const crypto::hash blkid = cryptonote::get_block_hash(bei.bl);
+
+      if (!m_batch_success)
+      {
+        // A database write failed. Everything this batch wrote, the pops above included, goes
+        // when the batch is aborted, and the cleanup then restores what is kept outside the
+        // database. Adding the old blocks back now would build on writes that are about to
+        // vanish. A failed write says nothing against the block, so it is not marked invalid.
+        MERROR("A database write failed while switching to the alternative chain at block " << blkid
+            << "; the batch is aborted and its changes restored when it ends");
+        return false;
+      }
+
       // rollback_blockchain_switching should be moved to two different
       // functions: rollback and apply_chain, but for now we pretend it is
       // just the latter (because the rollback was done above).
-      rollback_blockchain_switching(disconnected_chain, split_height);
+      if (!rollback_blockchain_switching(disconnected_chain, split_height))
+        MERROR("Could not add back every block of the previous chain after the failed switch; the chain now ends at height "
+            << m_db->height() - 1 << " and is completed again from peers");
 
-      const crypto::hash blkid = cryptonote::get_block_hash(bei.bl);
       add_block_as_invalid(bei.bl);
       MERROR("The block was inserted as invalid while connecting new alternative chain, block_id: " << blkid);
       m_db->remove_alt_block(blkid);
@@ -1264,9 +1392,9 @@ bool Blockchain::switch_to_alternative_blockchain(const std::list<block_extended
 
       for(auto alt_ch_to_orph_iter = alt_ch_iter; alt_ch_to_orph_iter != alt_chain.end(); )
       {
-        const auto &bei = *alt_ch_to_orph_iter++;
-        add_block_as_invalid(bei.bl);
-        m_db->remove_alt_block(blkid);
+        const auto &orphan = *alt_ch_to_orph_iter++;
+        add_block_as_invalid(orphan.bl);
+        m_db->remove_alt_block(cryptonote::get_block_hash(orphan.bl));
       }
       return false;
     }
@@ -5089,6 +5217,15 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
 
   auto block_processing_start = std::chrono::steady_clock::now();
   std::unique_lock lock{*this};
+
+  // A database write already failed in this batch. Its transaction is aborted when the batch
+  // ends, so nothing more may be built on it. The block itself is not at fault.
+  if (!m_batch_success)
+  {
+    MERROR("Not adding block " << id << ": a database write earlier in this batch failed");
+    return false;
+  }
+
   db_rtxn_guard rtxn_guard(m_db);
 
   auto t1 = std::chrono::steady_clock::now();
@@ -5222,18 +5359,17 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
     txs_found_in_pool.push_back(found_in_pool);
     transaction &tx = txs.back().first;
 
-    // FIXME: the storage should not be responsible for validation.
-    //        If it does any, it is merely a sanity check.
-    //        Validation is the purview of the Blockchain class
-    //        - TW
-    //
-    // ND: this is not needed, db->add_block() checks for duplicate k_images and fails accordingly.
-    // if (!check_for_double_spend(tx, keys))
-    // {
-    //     LOG_PRINT_L0("Double spend detected in transaction (id: " << tx_id);
-    //     bvc.m_verifivation_failed = true;
-    //     break;
-    // }
+    // A key image spent twice in this block, or already spent on the chain. The database
+    // refuses it too, but only by throwing in the middle of add_block(), which aborts the whole
+    // batch (every earlier block of it as well) and leaves the subsystems to be restored.
+    if (!check_for_double_spend(tx, keys))
+    {
+      MGINFO_RED("Block with id: " << id << " spends a key image twice (tx id: " << tx_id << ")");
+      add_block_as_invalid(bl);
+      bvc.m_verifivation_failed = true;
+      return_tx_to_pool(txs, txs_found_in_pool);
+      return false;
+    }
 
     auto cc = std::chrono::steady_clock::now();
     t_dblspnd += cc - dd;
@@ -5804,23 +5940,42 @@ bool Blockchain::update_checkpoints_from_json_file(const fs::path& file_path)
   //      caller decide course of action.
   bool result = true;
   {
-    std::unique_lock lock{*this};
+    // The pool lock first, as everywhere: popping puts the popped txs back in the pool.
+    auto lock = tools::unique_locks(m_tx_pool, *this);
     bool stop_batch = m_db->batch_start();
+    if (stop_batch)
+      m_batch_low_height = m_db->height();
 
-    for (std::vector<height_to_hash>::const_iterator it = first_to_check; it != one_past_last_to_check; it++)
+    try
     {
-      uint64_t block_height = it->height;
-      if (block_height >= m_db->height()) // if the checkpoint is for a block we don't have yet, move on
-        break;
-
-      if (!m_checkpoints.check_block(block_height, m_db->get_block_hash_from_height(block_height), nullptr))
+      for (std::vector<height_to_hash>::const_iterator it = first_to_check; it != one_past_last_to_check; it++)
       {
-        // roll back to a couple of blocks before the checkpoint
-        LOG_ERROR("Local blockchain failed to pass a checkpoint, rolling back!");
-        std::list<block_and_checkpoint> empty;
-        rollback_blockchain_switching(empty, block_height- 2);
-        result = false;
+        uint64_t block_height = it->height;
+        if (block_height >= m_db->height()) // if the checkpoint is for a block we don't have yet, move on
+          break;
+
+        if (!m_checkpoints.check_block(block_height, m_db->get_block_hash_from_height(block_height), nullptr))
+        {
+          // roll back to a couple of blocks before the checkpoint
+          LOG_ERROR("Local blockchain failed to pass a checkpoint, rolling back!");
+          std::list<block_and_checkpoint> empty;
+          rollback_blockchain_switching(empty, block_height- 2);
+          result = false;
+        }
       }
+    }
+    catch (const std::exception &e)
+    {
+      // A pop failed. Left open, the batch would make every later batch_start() wait for ever.
+      MERROR("Failed to roll back to a checkpoint: " << e.what());
+      if (!stop_batch)
+      {
+        m_batch_success = false; // inside a block batch: its cleanup aborts it and restores
+        throw;
+      }
+      m_db->batch_abort();
+      restore_after_batch_abort(m_batch_low_height);
+      return false;
     }
 
     if (stop_batch)
@@ -5859,6 +6014,7 @@ void Blockchain::block_longhash_worker(uint64_t height, const epee::span<const b
 bool Blockchain::cleanup_handle_incoming_blocks(bool force_sync)
 {
   bool success = false;
+  bool aborted = false;
 
   MTRACE("Blockchain::" << __func__);
 
@@ -5867,13 +6023,21 @@ bool Blockchain::cleanup_handle_incoming_blocks(bool force_sync)
     if (m_batch_success)
       m_db->batch_stop();
     else
+    {
       m_db->batch_abort();
+      aborted = true;
+    }
     success = true;
   }
   catch (const std::exception &e)
   {
     MERROR("Exception in cleanup_handle_incoming_blocks: " << e.what());
   }
+  m_batch_success = true;
+
+  // The abort took the database back to before the batch; everything kept outside it follows.
+  if (aborted && !restore_after_batch_abort(m_batch_low_height))
+    success = false;
 
   if (success && m_sync_counter > 0)
   {
@@ -6125,6 +6289,12 @@ bool Blockchain::prepare_handle_incoming_blocks(const std::vector<block_complete
 
   std::lock(m_tx_pool, *this);
 
+  if (m_needs_restart)
+  {
+    MERROR("Not taking blocks: the master node list, BNS or pool could not be restored after an aborted batch; restart the node");
+    return false;
+  }
+
   if(blocks_entry.size() == 0)
     return false;
 
@@ -6146,6 +6316,7 @@ bool Blockchain::prepare_handle_incoming_blocks(const std::vector<block_complete
     std::lock(m_tx_pool, *this);
   }
   m_batch_success = true;
+  m_batch_low_height = m_db->height();
 
   const uint64_t height = m_db->height();
   if ((height + blocks_entry.size()) < m_blocks_hash_check.size())

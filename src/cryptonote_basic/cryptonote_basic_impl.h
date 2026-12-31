@@ -54,6 +54,9 @@ namespace cryptonote {
   struct detached_info {
     uint64_t height;
     bool by_pop_blocks;
+    // Set when the database transaction that held the detached blocks was aborted: the database
+    // is already back at `height`, so a hook only has to bring its in-memory state back to it.
+    bool after_batch_abort = false;
   };
   using BlockchainDetachedHook = std::function<void(const detached_info& info)>;
 
