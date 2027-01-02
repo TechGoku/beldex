@@ -71,7 +71,7 @@ namespace tests
     void on_synchronized(){}
     void safesyncmode(const bool){}
     uint64_t get_current_blockchain_height(){return 1;}
-    void set_target_blockchain_height(uint64_t) {}
+    void set_target_blockchain_height(uint64_t height) { m_target_height = height; }
     bool init(const boost::program_options::variables_map& vm);
     bool deinit(){return true;}
     bool get_short_chain_history(std::list<crypto::hash>& ids);
@@ -100,7 +100,9 @@ namespace tests
     bool get_test_drop_download_height() {return true;}
     bool prepare_handle_incoming_blocks(const std::vector<cryptonote::block_complete_entry>  &blocks_entry, std::vector<cryptonote::block> &blocks) { return true; }
     bool cleanup_handle_incoming_blocks(bool force_sync = false) { return true; }
-    uint64_t get_target_blockchain_height() const { return 1; }
+    uint64_t get_target_blockchain_height() const { return m_target_height; }
+    uint64_t get_top_block_timestamp() const { return 0; }
+    uint64_t m_target_height = 1;
     size_t get_block_sync_size(uint64_t height) const { return cryptonote::BLOCKS_SYNCHRONIZING_DEFAULT_COUNT; }
     virtual crypto::hash on_transaction_relayed(const cryptonote::blobdata& tx) { return crypto::null_hash; }
     cryptonote::network_type get_nettype() const { return cryptonote::MAINNET; }

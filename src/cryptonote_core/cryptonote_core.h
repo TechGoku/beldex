@@ -795,6 +795,11 @@ namespace cryptonote
      uint64_t get_target_blockchain_height() const;
 
      /**
+      * @brief gets the timestamp of the top block of the main chain (0 if there is none)
+      */
+     uint64_t get_top_block_timestamp() const;
+
+     /**
       * @brief gets start_time
       *
       */

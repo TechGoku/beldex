@@ -82,6 +82,12 @@ namespace cryptonote
   constexpr auto REQUEST_NEXT_SCHEDULED_SPAN_THRESHOLD_STANDBY = 5s;
   constexpr auto REQUEST_NEXT_SCHEDULED_SPAN_THRESHOLD = 30s;
   constexpr auto IDLE_PEER_KICK_TIME = 10min;
+  // A peer that leaves this many requests in a row unanswered until IDLE_PEER_KICK_TIME is dropped.
+  constexpr uint32_t MAX_UNANSWERED_REQUESTS = 2;
+  // How many blocks a peer may claim beyond what can have been made since our top block.
+  constexpr uint64_t PLAUSIBLE_HEIGHT_MARGIN = 120;
+  // How old our top block may be for outgoing peers at our height to show that we are synchronized.
+  constexpr auto SYNCED_TOP_MAX_AGE = 30min;
   constexpr auto PASSIVE_PEER_KICK_TIME = 1min;
   constexpr auto DROP_ON_SYNC_WEDGE_THRESHOLD = 30s;
   constexpr auto LAST_ACTIVITY_STALL_THRESHOLD = 2s;
@@ -480,7 +486,10 @@ namespace cryptonote
 
     bool have_block = m_core.have_block(hshd.top_id);
 
-    if (!have_block && hshd.current_height > target)
+    // The stated height is only a number until the peer sends the blocks, so the target takes no
+    // more of it than can plausibly exist.
+    const uint64_t claimed_height = plausible_height(hshd.current_height);
+    if (!have_block && claimed_height > target)
     {
     /* As I don't know if accessing hshd from core could be a good practice,
     I prefer pushing target height to the core at the same time it is pushed to the user.
@@ -522,7 +531,7 @@ namespace cryptonote
       m_period_start_time = m_sync_start_time = std::chrono::steady_clock::now();
       m_sync_start_height = curr_height;
 
-      if (hshd.current_height >= curr_height + 10) // don't switch to unsafe mode just for a few blocks
+      if (claimed_height >= curr_height + 10) // don't switch to unsafe mode just for a few blocks
       {
         m_core.safesyncmode(false);
       }
@@ -539,7 +548,7 @@ namespace cryptonote
         m_sync_download_chain_size = 0;
         m_sync_download_objects_size = 0;
       }
-      m_core.set_target_blockchain_height((hshd.current_height));
+      m_core.set_target_blockchain_height(claimed_height);
     }
 
     if (m_no_sync)
@@ -552,6 +561,8 @@ namespace cryptonote
     {
       context.m_state = cryptonote_connection_context::state_normal;
       if(is_inital  && hshd.current_height >= target && target == m_core.get_current_blockchain_height())
+        on_connection_synchronized();
+      else if (!m_synchronized && tip_confirmed_by_outgoing_peers())
         on_connection_synchronized();
     }
     else
@@ -1215,6 +1226,7 @@ namespace cryptonote
 
     auto request_time = *context.m_last_request_time;
     context.m_last_request_time.reset();
+    context.m_unanswered_requests = 0;
 
     // calculate size of request
     size_t blocks_size = 0, others_size = 0;
@@ -1251,8 +1263,8 @@ namespace cryptonote
     }
 
     context.m_remote_blockchain_height = arg.current_blockchain_height;
-    if (context.m_remote_blockchain_height > m_core.get_target_blockchain_height())
-      m_core.set_target_blockchain_height(context.m_remote_blockchain_height);
+    if (const uint64_t claimed = plausible_height(context.m_remote_blockchain_height); claimed > m_core.get_target_blockchain_height())
+      m_core.set_target_blockchain_height(claimed);
 
     std::vector<crypto::hash> block_hashes;
     block_hashes.reserve(arg.blocks.size());
@@ -1801,6 +1813,8 @@ skip:
   bool t_cryptonote_protocol_handler<t_core>::kick_idle_peers()
   {
     MTRACE("Checking for idle peers...");
+    bool kicked = false;
+    std::vector<connection_id_t> unresponsive;
     m_p2p->for_each_connection([&](cryptonote_connection_context& context, nodetool::peerid_type peer_id)->bool
     {
       if (context.m_state == cryptonote_connection_context::state_synchronizing && context.m_last_request_time)
@@ -1808,16 +1822,33 @@ skip:
         const auto dt = std::chrono::steady_clock::now() - *context.m_last_request_time;
         if (dt > IDLE_PEER_KICK_TIME)
         {
+          context.m_last_request_time.reset();
+          // A peer that claims a higher chain can keep its claim in our target height for as long
+          // as it stays connected, so one that keeps leaving our requests unanswered must go.
+          if (++context.m_unanswered_requests >= MAX_UNANSWERED_REQUESTS)
+          {
+            unresponsive.push_back(context.m_connection_id);
+            return true;
+          }
           MINFO(context << " kicking idle peer, last update " << seconds_f{dt}.count() << " seconds ago");
           LOG_PRINT_CCONTEXT_L2("requesting callback");
-          context.m_last_request_time.reset();
           context.m_state = cryptonote_connection_context::state_standby; // we'll go back to adding, then (if we can't), download
           ++context.m_callback_request_count;
           m_p2p->request_callback(context);
+          kicked = true;
         }
       }
       return true;
     });
+    for (const auto& id : unresponsive)
+      m_p2p->for_connection(id, [&](cryptonote_connection_context& context, nodetool::peerid_type) {
+        MINFO(context << " dropping peer: " << context.m_unanswered_requests << " requests in a row went unanswered");
+        drop_connection(context, true /*add_fail*/, false);
+        return true;
+      });
+    // An idle peer's claim no longer counts towards the target height.
+    if (kicked)
+      lower_target_to_backed_claims(nullptr);
     return true;
   }
   //------------------------------------------------------------------------------------------------------------------------
@@ -2397,6 +2428,11 @@ skip:
       {
         MINFO(context << " we've reached this peer's blockchain height");
       }
+      if (!m_synchronized && tip_confirmed_by_outgoing_peers())
+      {
+        MGINFO_GREEN("SYNCHRONIZED OK (our top block is recent and outgoing peers are at our height)");
+        on_connection_synchronized();
+      }
     }
     return true;
   }
@@ -2480,6 +2516,7 @@ skip:
     MLOG_PEER_STATE("received chain");
 
     context.m_last_request_time.reset();
+    context.m_unanswered_requests = 0;
 
     m_sync_download_chain_size += arg.m_block_ids.size() * sizeof(crypto::hash);
 
@@ -2514,6 +2551,29 @@ skip:
       return 1;
     }
 
+    // A peer that says it has more blocks than it lists, but lists only blocks we already have, gives
+    // us nothing. An honest peer does that only when it answered from the last block it told us
+    // about and we have since passed its whole list with blocks from other peers, so ask once more
+    // from our own top: the answer to that holds a block we lack whenever the peer is ahead. A peer
+    // that answers it the same way claims blocks it does not have.
+    if (arg.total_height > arg.start_height + arg.m_block_ids.size() &&
+        std::all_of(arg.m_block_ids.begin(), arg.m_block_ids.end(), [this](const crypto::hash& id) { return m_core.have_block(id); }))
+    {
+      if (context.m_sent_stale_chain)
+      {
+        LOG_ERROR_CCONTEXT("claims a chain of height " << arg.total_height << " but its chain entry again holds no block we lack, dropping connection");
+        drop_connection(context, true, false);
+        return 1;
+      }
+      MDEBUG(context << " chain entry holds no block we lack; asking again from our top block");
+      context.m_sent_stale_chain = true;
+      context.m_last_known_hash = crypto::null_hash;
+      ++context.m_callback_request_count;
+      m_p2p->request_callback(context); // requests the chain from our top (see on_callback)
+      return 1;
+    }
+    context.m_sent_stale_chain = false;
+
     uint64_t n_use_blocks = arg.m_block_ids.size();//m_core.prevalidate_block_hashes(arg.start_height, arg.m_block_ids);
     if (n_use_blocks + HASH_OF_HASHES_STEP <= arg.m_block_ids.size())
     {
@@ -2539,8 +2599,8 @@ skip:
       return 1;
     }
 
-    if (arg.total_height > m_core.get_target_blockchain_height())
-      m_core.set_target_blockchain_height(arg.total_height);
+    if (const uint64_t claimed = plausible_height(arg.total_height); claimed > m_core.get_target_blockchain_height())
+      m_core.set_target_blockchain_height(claimed);
 
     return 1;
   }
@@ -2819,26 +2879,68 @@ skip:
   template<class t_core>
   void t_cryptonote_protocol_handler<t_core>::on_connection_close(cryptonote_connection_context &context)
   {
+    const uint64_t previous_target = m_core.get_target_blockchain_height();
+    lower_target_to_backed_claims(&context);
+    if (previous_target != 0 && m_core.get_target_blockchain_height() == 0 && context.m_state > cryptonote_connection_context::state_before_handshake && !m_stopping)
+      MCWARNING("global", "beldexd is now disconnected from the network");
+
+    m_block_queue.flush_spans(context.m_connection_id, false);
+    MLOG_PEER_STATE("closed");
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  uint64_t t_cryptonote_protocol_handler<t_core>::plausible_height(uint64_t claimed) const
+  {
+    // The most blocks that can have been made since our top block, by the local clock, is one per
+    // fastest POS block time. A fresh node's top block is old, so this does not hold back an honest
+    // sync, and after a long halt of the chain the limit grows with the time that has passed.
+    const uint64_t top_time = m_core.get_top_block_timestamp();
+    const auto now = static_cast<uint64_t>(std::time(nullptr));
+    const uint64_t since_top = now > top_time ? now - top_time : 0;
+    const uint64_t fastest_block = std::chrono::seconds{master_nodes::POS_MIN_TARGET_BLOCK_TIME}.count();
+    const uint64_t limit = m_core.get_current_blockchain_height() + since_top / fastest_block + PLAUSIBLE_HEIGHT_MARGIN;
+    return std::min(claimed, limit);
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  void t_cryptonote_protocol_handler<t_core>::lower_target_to_backed_claims(const cryptonote_connection_context* leaving)
+  {
+    // The highest plausible claim of the peers that stay connected and answer our requests. This
+    // only ever lowers the target: a new claim raises it when it arrives.
     uint64_t target = 0;
     m_p2p->for_each_connection([&](const connection_context& cntxt, nodetool::peerid_type peer_id) {
-      MINFO("DEBUGconnection state:" << cntxt.m_state  << " cntxtId:" << cntxt.m_connection_id << " context:"<<context.m_connection_id);
-      if (cntxt.m_state >= cryptonote_connection_context::state_synchronizing && cntxt.m_connection_id != context.m_connection_id){
+      if (cntxt.m_state >= cryptonote_connection_context::state_synchronizing
+          && (!leaving || cntxt.m_connection_id != leaving->m_connection_id)
+          && cntxt.m_unanswered_requests == 0)
         target = std::max(target, cntxt.m_remote_blockchain_height);
-      }
-      MINFO("Target found:" << target);
       return true;
     });
+    target = plausible_height(target);
     const uint64_t previous_target = m_core.get_target_blockchain_height();
     if (target < previous_target)
     {
       MINFO("Target height decreasing from " << previous_target << " to " << target);
       m_core.set_target_blockchain_height(target);
-      if (target == 0 && context.m_state > cryptonote_connection_context::state_before_handshake && !m_stopping)
-        MCWARNING("global", "beldexd is now disconnected from the network");
     }
-
-    m_block_queue.flush_spans(context.m_connection_id, false);
-    MLOG_PEER_STATE("closed");
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  bool t_cryptonote_protocol_handler<t_core>::tip_confirmed_by_outgoing_peers()
+  {
+    // A peer's claim to a higher chain must not keep us out of the synchronized state. We are
+    // synchronized as well when our top block is recent by the local clock and at least two of the
+    // peers we chose to connect to are at our height with a top block we have.
+    const auto now = static_cast<uint64_t>(std::time(nullptr));
+    if (m_core.get_top_block_timestamp() + static_cast<uint64_t>(std::chrono::seconds{SYNCED_TOP_MAX_AGE}.count()) < now)
+      return false;
+    const uint64_t height = m_core.get_current_blockchain_height();
+    size_t agreeing = 0;
+    m_p2p->for_each_connection([&](const connection_context& cntxt, nodetool::peerid_type) {
+      if (!cntxt.m_is_income && cntxt.m_state == cryptonote_connection_context::state_normal && cntxt.m_remote_blockchain_height == height)
+        ++agreeing;
+      return true;
+    });
+    return agreeing >= 2;
   }
 
   //------------------------------------------------------------------------------------------------------------------------

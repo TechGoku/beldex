@@ -65,6 +65,8 @@ namespace cryptonote
     uint64_t m_remote_blockchain_height{0};
     uint64_t m_last_response_height{0};
     std::optional<std::chrono::steady_clock::time_point> m_last_request_time;
+    uint32_t m_unanswered_requests{0}; // Requests in a row that reached the idle timeout unanswered
+    bool m_sent_stale_chain{false}; // Its last chain entry claimed more blocks but held none we lack
     epee::copyable_atomic m_callback_request_count{0}; //in debug purpose: problem with double callback rise
     crypto::hash m_last_known_hash{crypto::null_hash};
     uint32_t m_pruning_seed{0};

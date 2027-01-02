@@ -38,6 +38,7 @@
 #include "common/util.h"
 #include "epee/net/local_ip.h"
 #include <oxenc/endian.h>
+#include <ctime>
 #include <tuple>
 
 #include "common/beldex_integration_test_hooks.h"
@@ -419,6 +420,13 @@ namespace master_nodes
     }
   }
 
+  // Whether the block at this height is recent enough by the local clock to vote on it (see
+  // VOTE_MAX_BLOCK_AGE).
+  static bool height_recent_enough_to_vote(cryptonote::core& core, uint64_t height, uint64_t now)
+  {
+    return block_recent_enough_to_vote(core.get_blockchain_storage().get_db().get_block_timestamp(height), now);
+  }
+
   void quorum_cop::quorum_checkpoint_handle(uint64_t const start_voting_from_height_,uint64_t const height, const cryptonote::hf hf_version)
   {
     uint64_t const REORG_SAFETY_BUFFER_BLOCKS = (hf_version >= hf::hf13_checkpointing)
@@ -431,6 +439,7 @@ namespace master_nodes
     
     m_last_checkpointed_height = std::max(start_checkpointing_height, m_last_checkpointed_height);
 
+    const auto now = static_cast<uint64_t>(std::time(nullptr));
     for (;
          m_last_checkpointed_height < height;
          m_last_checkpointed_height += CHECKPOINT_INTERVAL)
@@ -440,6 +449,9 @@ namespace master_nodes
           continue;
     
       if (m_last_checkpointed_height < REORG_SAFETY_BUFFER_BLOCKS)
+        continue;
+
+      if (!height_recent_enough_to_vote(m_core, m_last_checkpointed_height, now))
         continue;
     
       auto quorum = m_core.get_quorum(quorum_type::checkpointing, m_last_checkpointed_height);
@@ -492,9 +504,17 @@ namespace master_nodes
     const auto& my_keys = m_core.get_master_keys();
     bool voting_enabled = m_core.master_node() && m_core.is_master_node(my_keys.pub, /*require_active=*/true);
 
+    // Only our own chain decides what we vote on. The target height is a peer's claim that nothing
+    // checks, so a peer could otherwise stop our votes, move the vote cursors past heights that are
+    // then never voted on, or lower the decommission credit we give other nodes.
     uint64_t const height        = cryptonote::get_block_height(block);
-    uint64_t const latest_height = std::max(m_core.get_current_blockchain_height(), m_core.get_target_blockchain_height());
+    uint64_t const latest_height = m_core.get_current_blockchain_height();
     if (latest_height < VOTE_LIFETIME)
+      return;
+
+    // A block that is already old by the local clock means we are still catching up.
+    const auto now = static_cast<uint64_t>(std::time(nullptr));
+    if (!block_recent_enough_to_vote(block.timestamp, now))
       return;
 
     uint64_t const start_voting_from_height = latest_height - VOTE_LIFETIME;
@@ -569,6 +589,9 @@ namespace master_nodes
 #endif
 
             if (!m_core.master_node())
+              continue;
+
+            if (!height_recent_enough_to_vote(m_core, m_obligations_height, now))
               continue;
 
             auto quorum = m_core.get_quorum(quorum_type::obligations, m_obligations_height);
@@ -654,7 +677,7 @@ namespace master_nodes
 
       if (master_node_infos.empty() ||
           !master_node_infos[0].info->can_transition_to_state(net, vote.block_height, vote.state_change.state,
-              std::max(core.get_current_blockchain_height(), core.get_target_blockchain_height()))
+              core.get_current_blockchain_height())
           ){
         // NOTE: Vote is valid but is invalidated because we cannot apply the change to a master node or it is not on the network anymore
         //       So don't bother generating a state change tx.

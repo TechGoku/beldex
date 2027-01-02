@@ -165,6 +165,17 @@ namespace master_nodes {
   inline constexpr size_t   STATE_CHANGE_MIN_NODES_TO_TEST          = 50;
   inline constexpr uint64_t VOTE_LIFETIME                           = cryptonote::BLOCKS_PER_HOUR * 2;
 
+  // The quorum cop votes on a height only while that height's block is younger than this by the
+  // local clock: VOTE_LIFETIME blocks at the fastest POS block time. Even on a chain that is
+  // catching up at that speed every such height is then within VOTE_LIFETIME of the tip, where every
+  // node accepts the vote, so a node that is still syncing never sends a vote its peers refuse.
+  inline constexpr std::chrono::seconds VOTE_MAX_BLOCK_AGE = VOTE_LIFETIME * POS_MIN_TARGET_BLOCK_TIME;
+
+  constexpr bool block_recent_enough_to_vote(uint64_t block_timestamp, uint64_t now)
+  {
+    return block_timestamp + static_cast<uint64_t>(VOTE_MAX_BLOCK_AGE.count()) > now;
+  }
+
     // Small Stake prevented from unlocking stake until a certain number of blocks have passed
   inline constexpr uint64_t SMALL_CONTRIBUTOR_UNLOCK_TIMER =  2880 * 30;
   inline constexpr uint64_t SMALL_CONTRIBUTOR_THRESHOLD = 2500;

@@ -610,3 +610,57 @@ TEST(master_nodes_ip_limit, equal_registration_heights_rank_the_same_for_any_inp
   } while (std::next_permutation(nodes.begin(), nodes.end(), [](const auto &a, const auto &b) { return a.pubkey < b.pubkey; }));
   EXPECT_EQ(orders, 120u);
 }
+
+// The quorum cop votes on a height only while its block is recent by the local clock, and never
+// because of a chain height a peer has claimed.
+TEST(master_nodes_vote_age, only_blocks_younger_than_the_limit_are_voted_on)
+{
+  using namespace std::literals;
+  EXPECT_EQ(master_nodes::VOTE_MAX_BLOCK_AGE, 1h);
+  const uint64_t now = 1'700'000'000;
+  EXPECT_TRUE(master_nodes::block_recent_enough_to_vote(now, now));
+  EXPECT_TRUE(master_nodes::block_recent_enough_to_vote(now + 300, now)); // clocks differ a little
+  EXPECT_TRUE(master_nodes::block_recent_enough_to_vote(now - 3599, now));
+  EXPECT_FALSE(master_nodes::block_recent_enough_to_vote(now - 3600, now));
+  EXPECT_FALSE(master_nodes::block_recent_enough_to_vote(now - 2 * 3600, now));
+}
+
+// A node that is still catching up must not send votes that the nodes at the tip refuse as too old:
+// they drop a peer that sends one. Whatever block such a node has just added, with the chain made at
+// the normal, the slowest or the fastest POS block time, every height it votes on must be inside the
+// vote window of a node at the tip.
+TEST(master_nodes_vote_age, a_node_catching_up_never_sends_a_vote_the_tip_refuses)
+{
+  const uint64_t now = 1'700'000'000;
+  const uint64_t tip = 100'000; // chain height of the nodes at the tip; their top block is made now
+  auto votes_refused_at_tip = [&](std::chrono::seconds block_time, std::chrono::seconds max_age) {
+    auto timestamp = [&](uint64_t height) { return now - (tip - 1 - height) * block_time.count(); };
+    auto recent = [&](uint64_t ts) { return ts + max_age.count() > now; };
+    size_t votes = 0, refused = 0;
+    for (uint64_t chain_height = tip - 2000; chain_height <= tip; ++chain_height)
+    {
+      const uint64_t block = chain_height - 1; // the block the catching-up node has just added
+      if (!recent(timestamp(block)))
+        continue;
+      // process_quorums votes on heights from chain_height - VOTE_LIFETIME up to the new block
+      for (uint64_t height = chain_height - master_nodes::VOTE_LIFETIME; height < block; ++height)
+      {
+        if (!recent(timestamp(height)))
+          continue;
+        master_nodes::quorum_vote_t vote{};
+        vote.block_height = height;
+        cryptonote::vote_verification_context vvc{};
+        ++votes;
+        if (!master_nodes::verify_vote_age(vote, tip, vvc, cryptonote::hf::hf17_POS))
+          ++refused;
+      }
+    }
+    EXPECT_GT(votes, 0u);
+    return refused;
+  };
+  for (auto block_time : {master_nodes::POS_MIN_TARGET_BLOCK_TIME, cryptonote::TARGET_BLOCK_TIME, master_nodes::POS_MAX_TARGET_BLOCK_TIME})
+    EXPECT_EQ(votes_refused_at_tip(block_time, master_nodes::VOTE_MAX_BLOCK_AGE), 0u) << "block time " << block_time.count() << "s";
+
+  // A two-hour limit is not enough: at the fastest block time such a node sends refused votes.
+  EXPECT_GT(votes_refused_at_tip(master_nodes::POS_MIN_TARGET_BLOCK_TIME, std::chrono::hours{2}), 0u);
+}

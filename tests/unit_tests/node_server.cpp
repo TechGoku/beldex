@@ -28,6 +28,7 @@
 //
 // Parts of this file are originally copyright (c) 2012-2013 The Cryptonote developers
 
+#include <ctime>
 #include <functional>
 #include <optional>
 #include <unordered_set>
@@ -59,13 +60,14 @@ class test_core
 public:
   void on_synchronized(){}
   void safesyncmode(const bool){}
-  uint64_t get_current_blockchain_height() const {return 1;}
-  void set_target_blockchain_height(uint64_t) {}
+  uint64_t get_current_blockchain_height() const {return height;}
+  void set_target_blockchain_height(uint64_t h) { target_height = h; }
   bool init(const boost::program_options::variables_map& vm) {return true ;}
   bool deinit(){return true;}
   bool get_short_chain_history(std::list<crypto::hash>& ids) const { return true; }
   bool have_block(const crypto::hash& id) const { return !known_blocks || known_blocks->count(id); }
-  std::pair<uint64_t, crypto::hash> get_blockchain_top() const { return {0, crypto::null_hash}; }
+  std::pair<uint64_t, crypto::hash> get_blockchain_top() const { return {height - 1, top_hash}; }
+  uint64_t get_top_block_timestamp() const { return top_timestamp; }
   std::vector<cryptonote::core::tx_verification_batch_info> parse_incoming_txs(const std::vector<cryptonote::blobdata>& tx_blobs, const cryptonote::tx_pool_options &opts) { return {}; }
   bool handle_parsed_txs(std::vector<cryptonote::core::tx_verification_batch_info> &parsed_txs, const cryptonote::tx_pool_options &opts, uint64_t *flash_rollback_height = nullptr) { if (flash_rollback_height) *flash_rollback_height = 0; return true; }
   std::vector<cryptonote::core::tx_verification_batch_info> handle_incoming_txs(const std::vector<cryptonote::blobdata>& tx_blobs, const cryptonote::tx_pool_options &opts) { return {}; }
@@ -99,6 +101,9 @@ public:
   std::function<bool(const std::vector<cryptonote::block_complete_entry>&)> prepare_hook;
   bool process_spans = true; // false: queue received spans without adding them
   uint64_t target_height = 1;
+  uint64_t height = 1;
+  crypto::hash top_hash = crypto::null_hash;
+  uint64_t top_timestamp = 0;
   int uptime_proofs_seen = 0;
   int btencoded_uptime_proofs_seen = 0;
   bool handle_uptime_proof(const cryptonote::NOTIFY_UPTIME_PROOF::request &proof, bool &my_uptime_proof_confirmation) { ++uptime_proofs_seen; return false; }
@@ -473,6 +478,183 @@ TEST_F(sync_span_test, kept_when_stopping)
   EXPECT_EQ(spans_from(a), 1u);
   EXPECT_FALSE(p2p.was_dropped(a));
   EXPECT_EQ(core.blocks_added.size(), 1u);
+}
+
+// A peer states its chain height in the handshake and in every timed sync, and nothing proves those
+// blocks exist until it sends them. Such a claim must not raise the target height beyond what can
+// plausibly exist, must not stay in it once the peer stops answering, and must not keep the node out
+// of the synchronized state.
+namespace
+{
+  struct connected_p2p : recording_p2p
+  {
+    void for_each_connection(std::function<bool(cryptonote::cryptonote_connection_context&, nodetool::peerid_type)> f) override
+    {
+      for (auto& [id, c] : peers)
+        if (!f(*c, 1))
+          break;
+    }
+  };
+
+  struct false_height_test : ::testing::Test
+  {
+    test_core core;
+    cryptonote::t_cryptonote_protocol_handler<test_core> proto{core};
+    connected_p2p p2p;
+    cryptonote::cryptonote_connection_context liar, out_a, out_b, in_c;
+    const uint64_t now = static_cast<uint64_t>(std::time(nullptr));
+
+    false_height_test()
+    {
+      proto.set_p2p_endpoint(&p2p);
+      core.height = 1000;
+      core.top_hash = crypto::rand<crypto::hash>();
+      core.top_timestamp = now;
+      core.target_height = 0;
+      core.known_blocks.emplace();
+      core.known_blocks->insert(core.top_hash);
+      connect(liar, MAKE_IPV4_ADDRESS(10,0,0,9), true);
+      connect(out_a, MAKE_IPV4_ADDRESS(10,0,0,1), false);
+      connect(out_b, MAKE_IPV4_ADDRESS(10,0,0,2), false);
+      connect(in_c, MAKE_IPV4_ADDRESS(10,0,0,3), true);
+    }
+
+    void connect(cryptonote::cryptonote_connection_context& c, const epee::net_utils::ipv4_network_address& addr, bool incoming)
+    {
+      static_cast<epee::net_utils::connection_context_base&>(c) =
+          epee::net_utils::connection_context_base{epee::connection_id_t::random(), addr, incoming};
+      p2p.peers[c.m_connection_id] = &c;
+    }
+
+    // the handshake of a peer that states this chain height and a top block we do not have
+    void handshake_claiming(cryptonote::cryptonote_connection_context& from, uint64_t height)
+    {
+      cryptonote::CORE_SYNC_DATA hshd{};
+      hshd.current_height = height;
+      hshd.top_id = crypto::rand<crypto::hash>();
+      hshd.top_version = cryptonote::get_network_version(core.get_nettype(), height - 1);
+      ASSERT_TRUE(proto.process_payload_sync_data(std::move(hshd), from, true));
+    }
+
+    // a peer we have synchronized with that is at our height
+    void at_our_height(cryptonote::cryptonote_connection_context& c)
+    {
+      c.m_state = cryptonote::cryptonote_connection_context::state_normal;
+      c.m_remote_blockchain_height = core.height;
+    }
+
+    void chain_entry(cryptonote::cryptonote_connection_context& from, uint64_t start, uint64_t total, const std::vector<crypto::hash>& ids)
+    {
+      from.m_state = cryptonote::cryptonote_connection_context::state_synchronizing;
+      from.m_last_request_time = std::chrono::steady_clock::now();
+      cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY::request arg{};
+      arg.start_height = start;
+      arg.total_height = total;
+      arg.m_block_ids = ids;
+      const std::string blob = epee::serialization::store_t_to_binary(arg);
+      std::string out;
+      bool handled = false;
+      proto.handle_invoke_map(true, cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY::ID, epee::strspan<uint8_t>(blob), out, from, handled);
+    }
+
+    void request_times_out(cryptonote::cryptonote_connection_context& c)
+    {
+      c.m_state = cryptonote::cryptonote_connection_context::state_synchronizing;
+      c.m_last_request_time = std::chrono::steady_clock::now() - 11min;
+      proto.kick_idle_peers();
+    }
+  };
+}
+
+TEST_F(false_height_test, a_claim_raises_the_target_only_as_far_as_is_plausible)
+{
+  // our top block is new, so at most the margin of 120 blocks can be above it
+  handshake_claiming(out_a, 1050);
+  EXPECT_EQ(core.target_height, 1050u);
+  handshake_claiming(liar, 1000 + 100'000);
+  EXPECT_EQ(core.target_height, 1120u);
+  EXPECT_EQ(liar.m_state, cryptonote::cryptonote_connection_context::state_synchronizing);
+}
+
+TEST_F(false_height_test, the_limit_grows_with_the_time_since_our_top_block)
+{
+  // two hours without a new block: up to 480 blocks at the fastest block time, plus the margin
+  core.top_timestamp = now - 2 * 3600;
+  handshake_claiming(out_a, 1500);
+  EXPECT_EQ(core.target_height, 1500u);
+  handshake_claiming(liar, 1000 + 100'000);
+  EXPECT_EQ(core.target_height, 1600u);
+}
+
+TEST_F(false_height_test, a_peer_that_leaves_two_requests_unanswered_is_dropped)
+{
+  handshake_claiming(liar, 1000 + 100'000);
+  at_our_height(out_a);
+  ASSERT_EQ(core.target_height, 1120u);
+
+  request_times_out(liar);
+  EXPECT_FALSE(p2p.was_dropped(liar));
+  EXPECT_EQ(liar.m_state, cryptonote::cryptonote_connection_context::state_standby);
+  EXPECT_EQ(core.target_height, 1000u); // its claim no longer counts
+
+  request_times_out(liar); // asked again, and again no answer
+  EXPECT_TRUE(p2p.was_dropped(liar));
+  EXPECT_EQ(p2p.host_fails, 1);
+}
+
+TEST_F(false_height_test, a_peer_that_answers_in_between_is_kept)
+{
+  // a slow peer: one request times out, the next one is answered
+  request_times_out(out_a);
+  ASSERT_EQ(out_a.m_unanswered_requests, 1u);
+  const auto entry = span_entry(1000, core.top_hash, 1);
+  core.process_spans = false;
+  out_a.m_state = cryptonote::cryptonote_connection_context::state_synchronizing;
+  out_a.m_last_request_time = std::chrono::steady_clock::now();
+  out_a.m_requested_objects = {entry_hash(entry)};
+  cryptonote::NOTIFY_RESPONSE_GET_BLOCKS::request arg{};
+  arg.blocks = {entry};
+  arg.current_blockchain_height = 1001;
+  const std::string blob = epee::serialization::store_t_to_binary(arg);
+  std::string out;
+  bool handled = false;
+  proto.handle_invoke_map(true, cryptonote::NOTIFY_RESPONSE_GET_BLOCKS::ID, epee::strspan<uint8_t>(blob), out, out_a, handled);
+  EXPECT_EQ(out_a.m_unanswered_requests, 0u);
+
+  request_times_out(out_a);
+  EXPECT_FALSE(p2p.was_dropped(out_a));
+  EXPECT_EQ(p2p.host_fails, 0);
+}
+
+TEST_F(false_height_test, a_peer_that_claims_more_but_lists_only_blocks_we_have_is_dropped)
+{
+  // first time: it may have answered from an old block of its own, so ask again from our top
+  chain_entry(liar, 999, 1000 + 100'000, {core.top_hash});
+  EXPECT_FALSE(p2p.was_dropped(liar));
+  EXPECT_TRUE(liar.m_sent_stale_chain);
+  EXPECT_EQ(liar.m_callback_request_count.load(), 1u); // asks the chain again from our top
+
+  // the answer to that is no better
+  chain_entry(liar, 999, 1000 + 100'000, {core.top_hash});
+  EXPECT_TRUE(p2p.was_dropped(liar));
+  EXPECT_EQ(p2p.host_fails, 1);
+}
+
+TEST_F(false_height_test, outgoing_peers_at_our_height_show_we_are_synchronized)
+{
+  handshake_claiming(liar, 1000 + 100'000);
+  ASSERT_LT(core.height, core.target_height); // the claim alone would keep us "syncing"
+
+  EXPECT_FALSE(proto.tip_confirmed_by_outgoing_peers());
+  at_our_height(out_a);
+  EXPECT_FALSE(proto.tip_confirmed_by_outgoing_peers()); // one is not enough
+  at_our_height(in_c);
+  EXPECT_FALSE(proto.tip_confirmed_by_outgoing_peers()); // a peer that connected to us does not count
+  at_our_height(out_b);
+  EXPECT_TRUE(proto.tip_confirmed_by_outgoing_peers());
+
+  core.top_timestamp = now - 3600; // our top block is old: we may be behind
+  EXPECT_FALSE(proto.tip_confirmed_by_outgoing_peers());
 }
 
 TEST(ban, add)
