@@ -419,6 +419,38 @@ TEST_F(sync_span_test, txs_that_do_not_parse_are_never_queued)
   expect_bad_span_gone(false);
 }
 
+TEST_F(sync_span_test, a_tx_the_block_does_not_list_is_never_queued)
+{
+  // A sync peer sends the real block but swaps its tx for another valid one (for example a
+  // token tx from after a fork, which this node would refuse while it is still before the fork).
+  // The count still matches, so only the hashes tell. The reply must be refused on arrival, with
+  // nothing queued and nothing shown to the core, and the sender dropped. An honest peer's copy
+  // of the same block must then be accepted.
+  const cryptonote::transaction real_tx = span_tx(1);
+  const cryptonote::transaction swapped_tx = span_tx(99);
+  ASSERT_NE(cryptonote::get_transaction_hash(swapped_tx), cryptonote::get_transaction_hash(real_tx));
+  cryptonote::block_complete_entry tampered = a_entry;
+  tampered.txs[0] = cryptonote::t_serializable_object_to_blob(swapped_tx);
+
+  std::vector<crypto::hash> txs_seen_by_core;
+  core.block_hook = [&](const cryptonote::block&, const cryptonote::pool_supplement& txs, cryptonote::block_verification_context&) {
+    for (const auto& [id, tx] : txs)
+      txs_seen_by_core.push_back(id);
+  };
+
+  core.process_spans = false;
+  EXPECT_NO_THROW(receive(a, {tampered}));
+  EXPECT_TRUE(p2p.was_dropped(a));
+  EXPECT_EQ(spans_from(a), 0u);
+
+  core.process_spans = true;
+  EXPECT_NO_THROW(receive(b, {a_entry}));
+  EXPECT_FALSE(p2p.was_dropped(b));
+  EXPECT_EQ(core.blocks_added, (std::vector<crypto::hash>{entry_hash(a_entry)}));
+  EXPECT_EQ(txs_seen_by_core, (std::vector<crypto::hash>{cryptonote::get_transaction_hash(real_tx)}));
+  EXPECT_EQ(p2p.host_fails, 0);
+}
+
 TEST_F(sync_span_test, block_verification_fails)
 {
   core.block_hook = [&](const cryptonote::block& blk, const cryptonote::pool_supplement&, cryptonote::block_verification_context& bvc) {
